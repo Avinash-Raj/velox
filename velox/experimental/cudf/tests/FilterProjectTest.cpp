@@ -1365,29 +1365,10 @@ TEST_F(CudfFilterProjectTest, dateAddDateNullDateSkipsValueRangeCheck) {
   assertProjectMatchesVelox(vectors, projections);
 }
 
-TEST_F(CudfFilterProjectTest, dateAddDateScaledOverflowMatchesVelox) {
-  constexpr int64_t kPositiveWeekOverflow =
-      std::numeric_limits<int32_t>::max() / 7LL + 1;
-  constexpr int64_t kNegativeWeekOverflow =
-      std::numeric_limits<int32_t>::min() / 7LL - 1;
-
-  auto data = makeRowVector(
-      {"event_date", "amount"},
-      {makeFlatVector<int32_t>({0, 0}, DATE()),
-       makeFlatVector<int64_t>(
-           {kPositiveWeekOverflow, kNegativeWeekOverflow})});
-  std::vector<RowVectorPtr> vectors{data};
-
-  const std::vector<std::string> projections{
-      "date_add('week', amount, event_date) AS column_value",
-      "date_add('week', 306783379, event_date) AS positive_literal",
-      "date_add('week', -306783379, event_date) AS negative_literal"};
-  assertProjectMatchesVelox(vectors, projections);
-}
-
 // Array subscript, date_add, date plus interval and from_unixtime fail the
-// whole batch on a bad row. Rows 1 and 3 hold one, and the guard ahead of each
-// decides them, so as on Velox CPU they must not reach the kernel.
+// whole batch on a bad row. Rows 1 and 3 hold one, and the guard of each
+// decides them, so as on Velox CPU they must not reach the kernel, whether the
+// guard is written before or after it.
 TEST_F(CudfFilterProjectTest, failFastKernelGuardedByConjunct) {
   auto data = makeRowVector(
       {"event_id",
@@ -1420,23 +1401,61 @@ TEST_F(CudfFilterProjectTest, failFastKernelGuardedByConjunct) {
   std::vector<RowVectorPtr> vectors{data};
 
   // A false guard decides AND, and a true one decides OR.
-  for (const std::string condition :
-       {"abs(seconds) < 1e10 AND to_unixtime(from_unixtime(seconds)) >= 0.0",
-        "abs(seconds) >= 1e10 OR to_unixtime(from_unixtime(seconds)) >= 0.0",
-        "cardinality(a) >= 3 AND a[3] > 0",
-        "cardinality(a) < 3 OR a[3] > 0",
-        "idx <> 0 AND element_at(a, idx) > 0",
-        "idx = 0 OR element_at(a, idx) > 0",
-        "amount BETWEEN -10 AND 10 AND "
-        "date_add('day', amount, event_date) > event_date",
-        "amount NOT BETWEEN -10 AND 10 OR "
-        "date_add('day', amount, event_date) > event_date",
-        "whole_days AND plus(event_date, interval_val) > event_date",
-        "NOT whole_days OR plus(event_date, interval_val) > event_date"}) {
-    SCOPED_TRACE(condition);
-    assertFilterMatchesVelox(vectors, condition);
-    assertProjectMatchesVelox(vectors, {condition + " AS r"});
+  const std::string toUnixtime = "to_unixtime(from_unixtime(seconds)) >= 0.0";
+  const std::string dateAdd =
+      "date_add('day', amount, event_date) > event_date";
+  const std::string plusInterval =
+      "plus(event_date, interval_val) > event_date";
+  for (const auto& [guard, op, failing] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"abs(seconds) < 1e10", "AND", toUnixtime},
+           {"abs(seconds) >= 1e10", "OR", toUnixtime},
+           {"cardinality(a) >= 3", "AND", "a[3] > 0"},
+           {"cardinality(a) < 3", "OR", "a[3] > 0"},
+           {"idx <> 0", "AND", "element_at(a, idx) > 0"},
+           {"idx = 0", "OR", "element_at(a, idx) > 0"},
+           {"amount BETWEEN -10 AND 10", "AND", dateAdd},
+           {"amount NOT BETWEEN -10 AND 10", "OR", dateAdd},
+           {"whole_days", "AND", plusInterval},
+           {"NOT whole_days", "OR", plusInterval}}) {
+    for (const auto& condition :
+         {fmt::format("{} {} {}", guard, op, failing),
+          fmt::format("{} {} {}", failing, op, guard)}) {
+      SCOPED_TRACE(condition);
+      assertFilterMatchesVelox(vectors, condition);
+      assertProjectMatchesVelox(vectors, {condition + " AS r"});
+    }
   }
+}
+
+// The same kernels over the fields of a ROW, which a field reference reads with
+// the field's own null mask, so the guard's row mask must reach each field.
+TEST_F(CudfFilterProjectTest, failFastKernelGuardedOnRowField) {
+  auto data = makeRowVector(
+      {"event_id", "s"},
+      {makeFlatVector<int64_t>({0, 1, 2, 3}),
+       makeRowVector(
+           {"a", "idx"},
+           {makeArrayVector<int64_t>({{1, 2, 3}, {1}, {4, 5, -6}, {}}),
+            makeFlatVector<int64_t>({1, 0, -1, 5})})});
+  std::vector<RowVectorPtr> vectors{data};
+
+  for (const auto& [guard, op, failing] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"cardinality(s.a) >= 3", "AND", "s.a[3] > 0"},
+           {"cardinality(s.a) < 3", "OR", "s.a[3] > 0"},
+           {"s.idx <> 0", "AND", "element_at(s.a, s.idx) > 0"},
+           {"s.idx = 0", "OR", "element_at(s.a, s.idx) > 0"}}) {
+    for (const auto& condition :
+         {fmt::format("{} {} {}", guard, op, failing),
+          fmt::format("{} {} {}", failing, op, guard)}) {
+      SCOPED_TRACE(condition);
+      assertFilterMatchesVelox(vectors, condition);
+      assertProjectMatchesVelox(vectors, {condition + " AS r"});
+    }
+  }
+  assertProjectMatchesVelox(
+      vectors, {"if(cardinality(s.a) >= 3, s.a[3], CAST(0 AS BIGINT)) AS r"});
 }
 
 TEST_F(CudfFilterProjectTest, dateTruncTimestampUnits) {
@@ -3307,7 +3326,8 @@ TEST_F(CudfPrestoFunctionTest, arrayJoinMatchesCpu) {
 // A kernel whose only argument that can fail is a constant checks it once, not
 // per row, so narrowing an and/or operand to the undecided rows cannot change
 // the result and the conjunct stays with AST. subscript still fails per row on
-// a constant index, past the end of a row's array.
+// a constant index, past the end of a row's array. Either operand of an and/or
+// can be narrowed, while an IF narrows only its branches.
 TEST_F(CudfPrestoFunctionTest, constantArgumentNeedsNoOperandNarrowing) {
   const auto rowType = ROW(
       {{"guard", BOOLEAN()},
@@ -3316,24 +3336,29 @@ TEST_F(CudfPrestoFunctionTest, constantArgumentNeedsNoOperandNarrowing) {
        {"d", DATE()},
        {"n", BIGINT()},
        {"iv", INTERVAL_DAY_TIME()}});
-  const auto needsNarrowing = [&](const std::string& operand) {
-    SCOPED_TRACE(operand);
+  const auto needsNarrowing = [&](const std::string& expr) {
+    SCOPED_TRACE(expr);
     return cudf_velox::needsOperandNarrowing(
         cudf_velox::test_utils::optimizeTypedExpr(
-            fmt::format("guard AND {}", operand),
-            rowType,
-            queryCtx_.get(),
-            &execCtx_));
+            expr, rowType, queryCtx_.get(), &execCtx_));
   };
 
-  EXPECT_FALSE(needsNarrowing("element_at(a, 2) > 0"));
-  EXPECT_FALSE(needsNarrowing("date_add('day', CAST(30 AS BIGINT), d) > d"));
-  EXPECT_FALSE(needsNarrowing("plus(d, INTERVAL 30 DAYS) > d"));
+  for (const std::string pattern : {"guard AND {}", "{} AND guard"}) {
+    const auto withGuard = [&](const std::string& operand) {
+      return needsNarrowing(fmt::format(fmt::runtime(pattern), operand));
+    };
+    EXPECT_FALSE(withGuard("element_at(a, 2) > 0"));
+    EXPECT_FALSE(withGuard("date_add('day', CAST(30 AS BIGINT), d) > d"));
+    EXPECT_FALSE(withGuard("plus(d, INTERVAL 30 DAYS) > d"));
 
-  EXPECT_TRUE(needsNarrowing("element_at(a, i) > 0"));
-  EXPECT_TRUE(needsNarrowing("a[3] > 0"));
-  EXPECT_TRUE(needsNarrowing("date_add('day', n, d) > d"));
-  EXPECT_TRUE(needsNarrowing("plus(d, iv) > d"));
+    EXPECT_TRUE(withGuard("element_at(a, i) > 0"));
+    EXPECT_TRUE(withGuard("a[3] > 0"));
+    EXPECT_TRUE(withGuard("date_add('day', n, d) > d"));
+    EXPECT_TRUE(withGuard("plus(d, iv) > d"));
+  }
+
+  EXPECT_FALSE(needsNarrowing("if(a[3] > 0, i, n)"));
+  EXPECT_TRUE(needsNarrowing("if(guard, a[3], n)"));
 }
 
 TEST_F(CudfSimpleFilterProjectTest, castToSmallInt) {

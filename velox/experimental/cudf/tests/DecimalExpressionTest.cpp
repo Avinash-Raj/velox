@@ -1277,6 +1277,20 @@ TEST_F(CudfDecimalTest, decimalDivideByZeroGuardedByConjunct) {
           .project({"d = " + zero + " OR q / d > " + one + " AS guarded"})
           .planNode());
 
+  // As on Velox CPU, a guard written after the divide protects it too.
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .filter("q / d > " + one + " AND d <> " + zero)
+          .planNode());
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project(
+              {"q / d > " + one + " AND d <> " + zero + " AS guarded",
+               "q / d > " + one + " OR d = " + zero + " AS guardedOr"})
+          .planNode());
+
   // Nested conjuncts compose because maskInputRows ANDs each operand's mask
   // into the null masks it was handed. Row 0 needs that AND: the outer guard
   // decides it, while its g of 1 would leave it undecided by the inner guard
@@ -1323,6 +1337,19 @@ TEST_F(CudfDecimalTest, decimalDivideByZeroGuardedByConjunct) {
                "a <= 0 OR d = " + zero + " OR q / d > " + one +
                    " AS guardedOr"})
           .planNode());
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(chainVectors)
+          .filter("q / d > " + one + " AND a > 0 AND d <> " + zero)
+          .planNode());
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(chainVectors)
+          .project(
+              {"q / d > " + one + " AND a > 0 AND d <> " + zero + " AS guarded",
+               "q / d > " + one + " OR a <= 0 OR d = " + zero +
+                   " AS guardedOr"})
+          .planNode());
 
   // A guard that decides no row hands the divide every row, and one that
   // decides every row keeps the divide from running at all.
@@ -1342,6 +1369,145 @@ TEST_F(CudfDecimalTest, decimalDivideByZeroGuardedByConjunct) {
                  "d = " + zero + " OR q / d > " + one + " AS guardedOr"})
             .planNode());
   }
+}
+
+// A field reference reads a ROW field with the field's own null mask, so the
+// rows a guard decides must be hidden in each field, not only in the ROW. Row
+// 0 has a zero divisor and row 2 a null one. `q` has no nulls, so it takes the
+// row mask as is; `n` is null on row 3, where the guard passes, so the row
+// mask and its own nulls must both apply.
+TEST_F(CudfDecimalTest, decimalDivideByZeroGuardedOnRowFields) {
+  auto input = makeRowVector(
+      {"s"},
+      {makeRowVector(
+          {"q", "n", "d"},
+          {
+              makeFlatVector<int64_t>({1000, 2000, 3000, 4000}, DECIMAL(5, 2)),
+              makeNullableFlatVector<int64_t>(
+                  {1000, 2000, 3000, std::nullopt}, DECIMAL(5, 2)),
+              makeNullableFlatVector<int64_t>(
+                  {0, 500, std::nullopt, 500}, DECIMAL(5, 2)),
+          })});
+  std::vector<RowVectorPtr> vectors = {input};
+  const std::string zero = "CAST('0.00' AS DECIMAL(5, 2))";
+  const std::string one = "CAST('1.00' AS DECIMAL(7, 2))";
+
+  for (const std::string numerator : {"s.q", "s.n"}) {
+    const auto quotient = numerator + " / s.d";
+    for (const auto& condition :
+         {"s.d <> " + zero + " AND " + quotient + " > " + one,
+          quotient + " > " + one + " AND s.d <> " + zero,
+          "s.d = " + zero + " OR " + quotient + " > " + one}) {
+      SCOPED_TRACE(condition);
+      assertCpuAndGpuAgree(
+          exec::test::PlanBuilder()
+              .values(vectors)
+              .filter(condition)
+              .planNode());
+      assertCpuAndGpuAgree(
+          exec::test::PlanBuilder()
+              .values(vectors)
+              .project({condition + " AS guarded"})
+              .planNode());
+    }
+    assertCpuAndGpuAgree(
+        exec::test::PlanBuilder()
+            .values(vectors)
+            .project(
+                {"if(s.d <> " + zero + ", " + quotient +
+                 ", CAST('0.00' AS DECIMAL(7, 2))) AS guarded"})
+            .planNode());
+  }
+}
+
+// Row 1 of `s` is null while its `d` field holds a valid zero. The divide must
+// see that row as null in `d`, both unguarded and when the guard leaves the row
+// undecided. Neither field references nor branch masking AND the null mask of
+// `s` into its fields; this relies on cuDF having done so when it built `s`.
+TEST_F(CudfDecimalTest, decimalDivideOnFieldsOfNullRow) {
+  auto input = makeRowVector(
+      {"s"},
+      {makeRowVector(
+          {"q", "d"},
+          {
+              makeFlatVector<int64_t>({1000, 2000, 3000}, DECIMAL(5, 2)),
+              makeFlatVector<int64_t>({500, 0, 250}, DECIMAL(5, 2)),
+          },
+          [](vector_size_t row) { return row == 1; })});
+  std::vector<RowVectorPtr> vectors = {input};
+  const std::string zero = "CAST('0.00' AS DECIMAL(5, 2))";
+  const std::string one = "CAST('1.00' AS DECIMAL(7, 2))";
+
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project({"s.q / s.d AS quotient"})
+          .planNode());
+  for (const auto& condition :
+       {"s.q > " + zero + " AND s.q / s.d > " + one,
+        "s.q / s.d > " + one + " AND s.q > " + zero}) {
+    SCOPED_TRACE(condition);
+    assertCpuAndGpuAgree(
+        exec::test::PlanBuilder().values(vectors).filter(condition).planNode());
+    assertCpuAndGpuAgree(
+        exec::test::PlanBuilder()
+            .values(vectors)
+            .project({condition + " AS guarded"})
+            .planNode());
+  }
+}
+
+// The row mask must reach the fields of a ROW nested in a ROW, and each masked
+// field must keep its own nulls. Row 0 has a zero divisor, row 1 a null `w`
+// where the guard passes, row 2 a null divisor, and row 3 a null `t` over a
+// zero divisor. `w` follows `t`, so a mask applied to the wrong field shows in
+// the comparison.
+TEST_F(CudfDecimalTest, decimalDivideByZeroGuardedOnNestedRowFields) {
+  auto input = makeRowVector(
+      {"s"},
+      {makeRowVector(
+          {"t", "w"},
+          {
+              makeRowVector(
+                  {"q", "d"},
+                  {
+                      makeFlatVector<int64_t>(
+                          {1000, 2000, 3000, 4000}, DECIMAL(5, 2)),
+                      makeNullableFlatVector<int64_t>(
+                          {0, 500, std::nullopt, 0}, DECIMAL(5, 2)),
+                  },
+                  [](vector_size_t row) { return row == 3; }),
+              makeNullableFlatVector<int64_t>(
+                  {100, std::nullopt, 100, 100}, DECIMAL(7, 2)),
+          })});
+  std::vector<RowVectorPtr> vectors = {input};
+  const std::string zero = "CAST('0.00' AS DECIMAL(5, 2))";
+  // The parser reads `s.t.d` as schema `s`, table `t` and column `d`, so a
+  // nested field is reached through the parenthesized `(s.t).d`.
+  const std::string divisor = "(s.t).d";
+  const std::string quotient = "(s.t).q / " + divisor;
+
+  for (const auto& condition :
+       {divisor + " <> " + zero + " AND " + quotient + " > s.w",
+        quotient + " > s.w AND " + divisor + " <> " + zero,
+        divisor + " = " + zero + " OR " + quotient + " > s.w",
+        quotient + " > s.w OR " + divisor + " = " + zero}) {
+    SCOPED_TRACE(condition);
+    assertCpuAndGpuAgree(
+        exec::test::PlanBuilder().values(vectors).filter(condition).planNode());
+    assertCpuAndGpuAgree(
+        exec::test::PlanBuilder()
+            .values(vectors)
+            .project({condition + " AS guarded"})
+            .planNode());
+  }
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project(
+              {"if(" + divisor + " <> " + zero + ", " + quotient +
+               ", CAST('0.00' AS DECIMAL(7, 2))) AS guarded"})
+          .planNode());
 }
 
 TEST_F(CudfDecimalTest, decimalModulo) {

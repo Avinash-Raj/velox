@@ -280,7 +280,11 @@ bool isOpAndInputsSupported(
 // not special form, name = function, so unsupported for astpure
 // "in", "between", "isnotnull" are not special form, but supported for astpure
 // Check if the expression (name + input types) is supported in AST.
-bool isAstExprSupported(const core::TypedExprPtr& expr) {
+// `narrowOperands` rejects calls whose operands need row narrowing; pass false
+// for a join filter call that reads both sides.
+bool isAstExprSupported(
+    const core::TypedExprPtr& expr,
+    bool narrowOperands = true) {
   using Op = cudf::ast::ast_operator;
 
   // Root literals use a scalar fill rather than a decimal AST operation.
@@ -355,10 +359,13 @@ bool isAstExprSupported(const core::TypedExprPtr& expr) {
 
   if (expr->isCallKind()) {
     // Precomputed operands are materialized over every row, so an operand
-    // after the first would also run on the rows the ones before it decide,
-    // e.g. q / d on the zero rows of `d <> 0 AND q / d > 1`. Leave such calls
+    // that can fail would also run on the rows the others decide, e.g. q / d
+    // on the zero rows of `d <> 0 AND q / d > 1`. Leave such calls
     // to their special-form evaluator, which narrows each operand's rows.
-    if (needsOperandNarrowing(expr)) {
+    // A join filter's rows are probe and build pairs, which one side's
+    // operand can't be narrowed to, so a call reading both sides stays in
+    // the AST and keeps the join on its AST path.
+    if (narrowOperands && needsOperandNarrowing(expr)) {
       return false;
     }
 
@@ -450,9 +457,19 @@ inline bool hasNonAstSubexprSpanningBothSides(
     const core::TypedExprPtr& expr,
     const RowTypePtr& leftSchema,
     const RowTypePtr& rightSchema) {
+  bool hasLeft = false, hasRight = false;
+  for (const auto& field : referencedInputFields(expr)) {
+    hasLeft |= leftSchema->containsChild(field);
+    hasRight |= rightSchema->containsChild(field);
+    if (hasLeft && hasRight) {
+      break;
+    }
+  }
+  const bool spansBothSides = hasLeft && hasRight;
+
   // Check if the expression is natively supported by AST
   // If it is, we don't need to precompute it, so cross-side references are fine
-  if (detail::isAstExprSupported(expr)) {
+  if (detail::isAstExprSupported(expr, !spansBothSides)) {
     // Recursively check children
     for (const auto& child : expr->inputs()) {
       if (hasNonAstSubexprSpanningBothSides(child, leftSchema, rightSchema)) {
@@ -462,16 +479,9 @@ inline bool hasNonAstSubexprSpanningBothSides(
     return false;
   }
 
-  // Expression needs precomputation - check if it spans both sides
-  bool hasLeft = false, hasRight = false;
-  for (const auto& field : referencedInputFields(expr)) {
-    hasLeft |= leftSchema->containsChild(field);
-    hasRight |= rightSchema->containsChild(field);
-    if (hasLeft && hasRight) {
-      return true;
-    }
-  }
-  return false;
+  // Expression needs precomputation, which is impossible if it spans both
+  // sides
+  return spansBothSides;
 }
 
 // Get nested column indices.
@@ -568,7 +578,9 @@ cudf::ast::expression const& AstContext::pushExprToTree(
         sideIdx, 0, expr->toString(), "", node);
   };
 
-  if (!detail::isAstExprSupported(expr)) {
+  const bool narrowOperands =
+      inputRowSchema.size() < 2 || findExpressionSide(expr) != -2;
+  if (!detail::isAstExprSupported(expr, narrowOperands)) {
     return compileSubExpression();
   }
 

@@ -110,8 +110,10 @@ using CudfCanEvaluate = std::function<
 /// when one row holds a value it rejects, e.g. a DECIMAL divide by zero or an
 /// array index out of bounds, where Velox CPU fails only if it evaluates that
 /// row. Such kernels pass a null row, so a special form that nulls the rows
-/// Velox CPU would not evaluate keeps them from failing; see
-/// registerCudfSpecialForm().
+/// Velox CPU would not evaluate, in each input column and in each field of a
+/// ROW input, keeps them from failing; see registerCudfSpecialForm(). A
+/// null-aware function between the two, e.g. coalesce, can still make such a
+/// row valid again.
 using CudfFailsOnInvalidRow =
     std::function<bool(const core::TypedExprPtr& expr)>;
 
@@ -225,11 +227,14 @@ class FunctionExpression : public CudfExpression {
   RowTypePtr inputRowSchema_;
 };
 
-/// Evaluates AND and OR, handing each operand only the rows the operands
-/// before it leave undecided, the rows Velox CPU's ConjunctExpr evaluates it
-/// on. LogicalFunction folds operands that were each materialized over every
-/// row, so otherwise a guard like d <> 0 would not keep a later q / d off the
-/// zero rows.
+/// Evaluates AND and OR, handing each operand that can fail on a row
+/// (hasFailFastSubexpr) only the rows the operands before it leave undecided.
+/// LogicalFunction folds operands that were each materialized over every row,
+/// so otherwise a guard like d <> 0 would not keep q / d off the zero rows.
+/// AND and OR give the same result in any operand order, so the operands that
+/// cannot fail run first and guard the rest wherever they are written, as on
+/// Velox CPU, whose ConjunctExpr clears a row's error once any operand decides
+/// that row. Stops once every row is decided.
 class ConjunctExpression : public CudfExpression {
  public:
   /// Builds the function and its operand evaluators with the session config.
@@ -250,9 +255,12 @@ class ConjunctExpression : public CudfExpression {
  private:
   bool isAnd_{false};
   std::shared_ptr<CudfFunction> function_;
-  // The non-constant operands, in order; LogicalFunction inlines the
-  // constants.
+  // The non-constant operands, those that cannot fail first; LogicalFunction
+  // inlines the constants.
   std::vector<std::shared_ptr<CudfExpression>> subexpressions_;
+  // For each operand in subexpressions_, the input columns to hide the
+  // decided rows in: those it reads if it can fail on a row, else none.
+  std::vector<std::vector<cudf::size_type>> maskedColumns_;
 };
 
 /// Evaluates IF and single-branch SWITCH, handing each branch only the rows
@@ -293,14 +301,23 @@ class ConditionalExpression : public CudfExpression {
   // positions shift when a constant branch is dropped, so `if(c, 1, x)` keeps
   // only the ELSE branch.
   std::vector<bool> isThenBranch_;
+  // For each branch in subexpressions_[1..], the input columns to hide the
+  // rows it does not supply in: those it reads if it can fail on a row, else
+  // none.
+  std::vector<std::vector<cudf::size_type>> maskedColumns_;
 };
 
 /// The evaluator for a special form, a call that, like Velox CPU's ConjunctExpr
-/// and SwitchExpr, evaluates each operand after the first only on some rows.
+/// and SwitchExpr, evaluates some operands only on some rows.
 struct CudfSpecialFormSpec {
   CudfExpressionEvaluatorCreate create;
   // If set, this must return true before 'create' is used.
   CudfExpressionEvaluatorCanEvaluate canEvaluate;
+  // Whether the operands can run in any order, as for AND and OR, so that
+  // each one can be narrowed to the rows the others leave undecided.
+  // Otherwise only the operands after the first, e.g. the branches of an IF,
+  // are narrowed.
+  bool operandsCommute{false};
 };
 
 /// Registers the evaluator for the special forms in `names`. The forms keep
@@ -311,9 +328,10 @@ void registerCudfSpecialForm(
     const std::vector<std::string>& names,
     CudfSpecialFormSpec spec);
 
-/// True if `expr` is a registered special form an operand after the first of
-/// which holds a kernel that fails on an invalid row (hasFailFastSubexpr). Such
-/// a call must evaluate that operand only on the rows Velox CPU would, so the
+/// True if `expr` is a registered special form with an operand that holds a
+/// kernel that fails on an invalid row (see CudfFailsOnInvalidRow): any
+/// operand of an AND or OR, or an operand after the first otherwise. Such a
+/// call must evaluate that operand only on the rows Velox CPU would, so the
 /// AST and JIT evaluators, which run every operand over every row, turn it
 /// down.
 bool needsOperandNarrowing(const core::TypedExprPtr& expr);
@@ -387,11 +405,6 @@ bool containsCastFromVarchar(
 
 /// Returns true if 'expr' holds a CAST or TRY_CAST from TIMESTAMP to VARCHAR.
 bool containsTimestampToVarcharCast(const core::TypedExprPtr& expr);
-
-/// Returns true if a node in 'expr' calls a function whose registration
-/// declares that, for that call, its kernel fails the whole batch on one row's
-/// value; see CudfFailsOnInvalidRow.
-bool hasFailFastSubexpr(const core::TypedExprPtr& expr);
 
 /// Extract the full field path from a field access / dereference chain.
 /// Returns nullopt for non-field expressions.
