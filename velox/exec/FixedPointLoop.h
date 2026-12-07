@@ -23,6 +23,7 @@
 #include <folly/coro/Task.h>
 #include <folly/futures/SharedPromise.h>
 
+#include <atomic>
 #include <optional>
 
 #include "velox/core/FixedPointPlanNodes.h"
@@ -56,8 +57,14 @@ struct NestedFixedPoint {
   /// exists.
   std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch{};
 
-  /// The workers the nested loop runs on, by destination: the enclosing
-  /// loop's, or worker 0 alone for a loop nested in a verdict plan.
+  /// The unique row id pool of the loop's task (see Task::uniqueRowIdPool()),
+  /// which the sub-task's AssignUniqueId operators draw from, so their ids do
+  /// not repeat across the loop's stages and iterations.  Null when no loop
+  /// created the sub-task.
+  std::shared_ptr<std::atomic_int64_t> uniqueRowIdPool{};
+
+  /// The workers the nested loop runs on, by destination: those of the
+  /// enclosing loop that run the stage it is nested in.
   std::vector<std::string> workers{};
 
   /// The enclosing loop's nesting.  The nested loop appends a step naming
@@ -67,96 +74,6 @@ struct NestedFixedPoint {
   /// The enclosing loop's iteration that runs the sub-task; 0 for an initial
   /// plan.
   int32_t iteration{0};
-};
-
-/// Experimental and subject to change, like FixedPointExecutionStats.
-/// Statistics of one sub-task a fixed point ran.
-struct FixedPointPlanExecutionStats {
-  /// Index of the plan in the body plans followed by the convergence plans; 0
-  /// for an initial plan.
-  size_t planIndex{0};
-
-  /// Driver limit the sub-task was started with.
-  uint32_t maxDrivers{0};
-
-  /// The sub-task's statistics.  Empty for a plan that nests a fixed point,
-  /// whose work runs in that nested loop's sub-tasks.  The nested loop reports
-  /// its iterations through FixedPointOptions::onIterationStats.
-  /// TODO: Report the nested loop's own FixedPointExecutionStats.
-  TaskStats taskStats{};
-};
-
-/// Experimental and subject to change, like FixedPointExecutionStats.
-/// Statistics of one run of a body or convergence plan chain.
-/// Serial mode runs a single plan per chain, so it reports only totalNanos,
-/// outputRows and plans; the other timings stay zero.
-struct FixedPointChainExecutionStats {
-  /// Time to create the chain's sub-tasks.
-  uint64_t taskCreationNanos{0};
-
-  /// Time to start them.
-  uint64_t taskStartNanos{0};
-
-  /// Time to wire each consumer plan to its peers' producers.
-  uint64_t exchangeWiringNanos{0};
-
-  /// Time from the end of wiring until every sub-task completed.
-  uint64_t taskCompletionWaitNanos{0};
-
-  /// Time spent copying the last plan's output, summed across its drivers, so
-  /// it can exceed totalNanos.
-  uint64_t outputCopyNanos{0};
-
-  /// Time a worker other than worker 0 waited for worker 0's verdict, whether
-  /// or not it arrived.  Part of totalNanos.
-  uint64_t verdictWaitNanos{0};
-
-  /// Wall time of the whole chain.
-  uint64_t totalNanos{0};
-
-  /// Rows the last plan produced.
-  uint64_t outputRows{0};
-
-  /// One entry per plan, in chain order.
-  std::vector<FixedPointPlanExecutionStats> plans{};
-};
-
-/// Experimental and subject to change, like FixedPointExecutionStats.
-/// Statistics of one loop iteration.
-struct FixedPointIterationExecutionStats {
-  /// Zero-based iteration number.
-  int32_t iteration{0};
-
-  /// The body chain.
-  FixedPointChainExecutionStats body{};
-
-  /// Time to write the body's output into the output state entry.
-  uint64_t stateWriteNanos{0};
-
-  /// The convergence chain, when the node has one.
-  std::optional<FixedPointChainExecutionStats> convergence{};
-
-  /// Whether this iteration converged.
-  bool converged{false};
-
-  /// Wall time of the body, the state write and the convergence chain.
-  uint64_t totalNanos{0};
-};
-
-/// Experimental: this struct and the structs it holds may change without
-/// notice, so projects outside Velox should not depend on them yet.
-/// Statistics of a fixed point's run so far.
-struct FixedPointExecutionStats {
-  /// Time to create the persistent state and run the initial plans.
-  uint64_t initializationNanos{0};
-
-  /// One entry per initial plan, in declaration order.
-  std::vector<FixedPointPlanExecutionStats> initializationPlans{};
-
-  /// One entry per completed iteration.  To bound memory, only the first
-  /// three iterations and the latest one keep their sub-tasks' TaskStats; the
-  /// others keep empty TaskStats.
-  std::vector<FixedPointIterationExecutionStats> iterations{};
 };
 
 /// Runs the iterations of the FixedPointNode leaf of its owning task's plan.
@@ -189,8 +106,8 @@ struct FixedPointExecutionStats {
 ///    on the FixedPointNode, or an initial plan's source splits -- and
 ///    the task's own drivers every other split.
 ///  - A failed loop fails the task.
-///  - taskStats() covers the task's own pipeline.  The experimental
-///    Task::fixedPointExecutionStats() reports the loop's sub-tasks.
+///  - taskStats() covers the task's own pipeline and the loop's plans (see
+///    addStats()).
 ///
 /// In parallel mode, when the owning task ends -- requestCancel(),
 /// requestAbort(), or a failure -- the loop stops at its next wait: it aborts
@@ -267,9 +184,19 @@ class FixedPointLoop {
     return iterations_;
   }
 
-  /// Returns a snapshot of the execution statistics so far.  Safe to call from
-  /// any thread, during the run or after it ends, including after a failure.
-  FixedPointExecutionStats executionStats() const;
+  /// Adds what the loop has done so far to 'stats', its owning task's
+  /// statistics, for Task::taskStats():
+  ///  - Sets the runtime stats named in FixedPointStatNames on the
+  ///    FixedPointNode's operator.
+  ///  - Appends the operator statistics of the plans the loop ran -- initial,
+  ///    body and convergence -- each summed over its runs: one PipelineStats
+  ///    per pipeline of each plan, with the operators' plan node ids.  They
+  ///    cover the sub-tasks that have finished.  A sub-task finishes with its
+  ///    output pipeline, and a driver of another pipeline that closes after
+  ///    that is left out of its operators' numDrivers.
+  /// Safe to call from any thread, during the run or after it ends, including
+  /// after a failure.
+  void addStats(TaskStats& stats) const;
 
   /// This worker's persistent state, created at the start of run(); null
   /// before.  The StateSource/StateHashJoin operators of the sub-tasks the
@@ -328,48 +255,34 @@ class FixedPointLoop {
       int32_t iteration,
       std::vector<std::string> workers);
 
-  // Phase 1: runs each state's initial plan and stores this worker's shard,
-  // recording each plan into 'initializationPlans'.
-  folly::coro::Task<void> initializeState(
-      std::vector<FixedPointPlanExecutionStats>& initializationPlans);
+  // Phase 1: runs each state's initial plan and stores this worker's shard.
+  folly::coro::Task<void> initializeState();
 
   // Builds a join hash table once from its initial plan and stores it.  Each
   // output driver of the initial plan fills its own table as rows arrive, and
   // the tables are merged at the end, in parallel on the query executor for a
-  // large table.  Returns the initial plan's statistics.
-  folly::coro::Task<FixedPointPlanExecutionStats> buildHashTable(
+  // large table.
+  folly::coro::Task<void> buildHashTable(
       const core::HashTableStateDeclaration& declaration);
 
-  // Runs this worker's column of per-plan sub-tasks over the chain 'plans' for
-  // 'iteration', wiring each consumer plan's Exchange to the previous-plan
-  // producer of every worker.  Returns the last plan's output copied into
-  // 'pool'.  Serves both chains a fixed point runs: 'planIndexOffset' is added
-  // to the plan index in the statistics, so the body's plans (offset 0) and the
-  // convergence sequence's (offset node_->plans().size()) are told apart.  The
-  // plans this worker runs share iterationDrivers().
-  // 'producesVerdict' says the last plan produces the convergence verdict, a
-  // single row, so it runs on one driver of its own, outside the budget.
-  // 'runLastPlan' false skips the last plan on this worker; the chain's other
-  // plans still run and feed the peers that run it.  Records the run into
-  // 'stats'.
-  folly::coro::Task<std::vector<RowVectorPtr>> runParallelChain(
-      const std::vector<core::PlanNodePtr>& plans,
-      size_t planIndexOffset,
+  // Runs, for 'iteration', a sub-task for each stage of 'plan' that this
+  // worker runs -- a stage runs on the first numTasks() workers -- and wires
+  // each Exchange to the producer of the stage it reads on every worker that
+  // runs it (see ExchangeWiring).  Returns the root's output copied into
+  // 'pool', or nothing when this worker does not run the root.  Serves the
+  // body and the convergence.  The plans this worker runs share
+  // iterationDrivers().  'producesVerdict' says the root produces the
+  // convergence verdict, a single row, so it runs on one driver of its own,
+  // outside the budget.
+  folly::coro::Task<std::vector<RowVectorPtr>> runParallelStages(
+      const core::MultiStagePlan& plan,
       int32_t iteration,
       memory::MemoryPool* pool,
-      bool producesVerdict,
-      bool runLastPlan,
-      FixedPointChainExecutionStats& stats);
+      bool producesVerdict);
 
   // Driver budget for the plans run after initialization; see
   // FixedPointOptions::iterationMaxDrivers.
   uint32_t iterationDrivers() const;
-
-  // The output of a sub-task drainPlan ran, and the sub-task's statistics.
-  struct DrainedPlan {
-    std::vector<RowVectorPtr> batches;
-    TaskStats taskStats;
-  };
 
   // Runs 'plan' as a sub-task in this worker's execution mode and returns its
   // output batches, copied into 'pool'.  Serial mode drains via next() on the
@@ -379,7 +292,7 @@ class FixedPointLoop {
   // has one.  Used for the initial plans (with the parent maxDrivers) and, in
   // serial mode, the body and convergence plans.  'iteration' is 0 for an
   // initial plan.
-  folly::coro::Task<DrainedPlan> drainPlan(
+  folly::coro::Task<std::vector<RowVectorPtr>> drainPlan(
       core::PlanNodePtr plan,
       int32_t iteration,
       memory::MemoryPool* pool,
@@ -388,8 +301,9 @@ class FixedPointLoop {
   // Runs 'plan' as a sub-task in this worker's execution mode and feeds its
   // split source, handing its output to consumers from 'consumerSupplier': one
   // per output driver in parallel mode, a single one on the calling thread in
-  // serial mode.  Returns the sub-task's statistics.
-  folly::coro::Task<TaskStats> consumePlan(
+  // serial mode.  Adds the sub-task's statistics to the loop's (see
+  // addSubTaskStats()).
+  folly::coro::Task<void> consumePlan(
       core::PlanNodePtr plan,
       int32_t iteration,
       uint32_t maxDrivers,
@@ -414,7 +328,7 @@ class FixedPointLoop {
   void releaseRemoteSplits();
 
   // Label for an internal sub-task of this worker that no peer addresses (an
-  // initial, convergence, serial-body, or last-in-chain sub-task).
+  // initial, convergence, serial-body, or root sub-task).
   std::string subTaskId();
 
   // The address of this loop on the worker at 'destination'.
@@ -448,10 +362,6 @@ class FixedPointLoop {
 
   // Lives in the owning task's plan fragment, which outlives this loop.
   const core::FixedPointNode* const node_;
-
-  // The convergence plans in the order they run: the node's convergence
-  // 'plans', then its 'verdict' plan, when set.
-  std::vector<core::PlanNodePtr> convergencePlans_;
 
   int32_t workerIndex_{0};
   int32_t numWorkers_{1};
@@ -520,11 +430,35 @@ class FixedPointLoop {
   std::shared_ptr<PersistentState> state_;
 
   int64_t subTaskCounter_{0};
-  int64_t iterations_{0};
+  // Read by addStats() from any thread.
+  std::atomic<int64_t> iterations_{0};
 
-  // Written by the loop thread as each phase completes; read by
-  // executionStats() from any thread.
-  folly::Synchronized<FixedPointExecutionStats> executionStats_;
+  // Adds the statistics of a finished sub-task that ran 'plan' to 'stats_':
+  // those of the operators of the plan's nodes, which leaves out operators of
+  // no plan node, such as the sink that collects the plan's output.
+  void addSubTaskStats(const core::PlanNode& plan, const TaskStats& stats);
+
+  // Written by the loop thread; read by addStats() from any thread.
+  struct Stats {
+    // Wall time of initialize(), once it completed.
+    std::optional<int64_t> initWallNanos;
+    // One value per iteration: its body, state write and convergence.
+    RuntimeMetric iterationWallNanos{RuntimeCounter::Unit::kNanos};
+    // The loop ran maxIterations without converging, although it checks.
+    bool maxIterationsReached{false};
+
+    // The operator statistics of the plans the loop ran, summed over their
+    // runs.
+    // Index in 'pipelines' of each pipeline of each plan, by plan root id and
+    // the pipeline's index in the plan's sub-task.
+    folly::F14FastMap<std::pair<core::PlanNodeId, size_t>, size_t> indices;
+    std::vector<PipelineStats> pipelines;
+    // The ids of each plan's nodes, by plan root id, collected on its first
+    // run.
+    folly::F14FastMap<core::PlanNodeId, folly::F14FastSet<core::PlanNodeId>>
+        planNodeIds;
+  };
+  folly::Synchronized<Stats> stats_;
 
   // Resolved when the loop finishes, successfully or not.
   folly::SharedPromise<folly::Unit> finished_;

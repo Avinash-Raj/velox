@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
@@ -31,7 +32,6 @@
 #include "velox/common/io/IoStatisticsRuntimeStats.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/common/FileColumnHandle.h"
-#include "velox/connectors/common/FileConnectorUtil.h"
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/common/PartitionValue.h"
 #include "velox/connectors/hive/FileHandle.h"
@@ -41,6 +41,7 @@
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/expression/ExprOptimizer.h"
+#include "velox/expression/ExprToSubfieldFilter.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/type/Filter.h"
 
@@ -198,6 +199,63 @@ SubfieldFilterDecimalTypes parquetDecimalTypes(
   return decimalTypes;
 }
 
+SubfieldFilterTimestampTypes parquetTimestampTypes(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    bool fileColumnNamesReadAsLowerCase) {
+  using ParquetType = cudf::io::parquet::Type;
+  using ConvertedType = cudf::io::parquet::ConvertedType;
+  VELOX_CHECK(!schema.empty(), "Cannot build a filter from an empty schema");
+  SubfieldFilterTimestampTypes types;
+  for (const auto index : schema.front().children_idx) {
+    VELOX_CHECK_LT(
+        index, schema.size(), "Parquet schema child index out of range");
+    const auto& column = schema[index];
+    std::optional<cudf::type_id> type;
+    if (column.type == ParquetType::INT96) {
+      type = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    } else if (column.logical_type.has_value()) {
+      const auto& logical = *column.logical_type;
+      if (logical.is_timestamp_millis()) {
+        type = cudf::type_id::TIMESTAMP_MILLISECONDS;
+      } else if (logical.is_timestamp_micros()) {
+        type = cudf::type_id::TIMESTAMP_MICROSECONDS;
+      } else if (logical.is_timestamp_nanos()) {
+        type = cudf::type_id::TIMESTAMP_NANOSECONDS;
+      }
+    } else if (column.converted_type == ConvertedType::TIMESTAMP_MILLIS) {
+      type = cudf::type_id::TIMESTAMP_MILLISECONDS;
+    } else if (column.converted_type == ConvertedType::TIMESTAMP_MICROS) {
+      type = cudf::type_id::TIMESTAMP_MICROSECONDS;
+    }
+    if (type) {
+      types.emplace(
+          fileColumnNamesReadAsLowerCase
+              ? functions::stringImpl::utf8StrToLowerCopy(column.name)
+              : column.name,
+          *type);
+    }
+  }
+  return types;
+}
+
+// cuDF overrides the timestamp unit for all of a file's columns at once and
+// decodes INT96 as int64 nanoseconds, which overflow outside 1677-2262. Read
+// files with any INT96 column as microseconds unless the session asks for
+// nanoseconds; otherwise keep each column's native unit (EMPTY).
+cudf::data_type parquetTimestampReadType(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    cudf::type_id sessionType) {
+  if (std::ranges::none_of(schema, [](const auto& element) {
+        return element.type == cudf::io::parquet::Type::INT96;
+      })) {
+    return cudf::data_type{cudf::type_id::EMPTY};
+  }
+  return cudf::data_type{
+      sessionType == cudf::type_id::TIMESTAMP_NANOSECONDS
+          ? sessionType
+          : cudf::type_id::TIMESTAMP_MICROSECONDS};
+}
+
 // Returns whether a constant-folded filter keeps every row. A null constant
 // keeps none, matching SQL three-valued logic.
 bool isTrueConstant(
@@ -240,7 +298,188 @@ bool testPartitionKeyFilter(
                     kIsoString));
 }
 
+// A connector sees the session time zone settings but not the session
+// QueryConfig. As a workaround, the remaining filter is folded and compiled
+// against a local QueryCtx with only those settings, and a filter that depends
+// on another setting runs on the CPU data source.
+// TODO: Remove the workaround once ConnectorQueryCtx exposes the session
+// QueryConfig (facebookincubator/velox#19476) and expression::optimize can fold
+// through the session's evaluator (facebookincubator/velox#17898).
+// NOTE: A setting left at its default can still change a fold, such as how
+// TIMESTAMP WITH TIME ZONE renders as VARCHAR.
+std::shared_ptr<core::QueryCtx> makeRemainingFilterQueryCtx(
+    const ConnectorQueryCtx& connectorQueryCtx) {
+  std::unordered_map<std::string, std::string> sessionSettings{
+      {core::QueryConfig::kAdjustTimestampToTimezone,
+       connectorQueryCtx.adjustTimestampToTimezone() ? "true" : "false"}};
+  // An empty time zone is not a valid setting; leaving it unset means UTC.
+  if (!connectorQueryCtx.sessionTimezone().empty()) {
+    sessionSettings.emplace(
+        core::QueryConfig::kSessionTimezone,
+        connectorQueryCtx.sessionTimezone());
+  }
+  return core::QueryCtx::create(
+      nullptr, core::QueryConfig{std::move(sessionSettings)});
+}
+
+// Returns whether the remaining filter depends on a session setting the local
+// QueryCtx lacks. A cast from VARCHAR follows legacy_cast and
+// cast_string_to_floating_point_lenient_inf_nan. A cast from TIMESTAMP to
+// VARCHAR follows legacy_cast and the session time zone, which the data source
+// cannot apply to a column's text.
+// NOTE: A cast from TIMESTAMP to VARCHAR is looked for before folding, which
+// would fold a constant one with the default settings. A cast from VARCHAR is
+// looked for after folding, so that a cast of a VARCHAR constant, the form a
+// plan gives a DECIMAL constant, still folds away.
+bool needsSessionQueryConfig(
+    const core::TypedExprPtr& unfoldedFilter,
+    const core::TypedExprPtr& foldedFilter) {
+  return containsTimestampToVarcharCast(unfoldedFilter) ||
+      containsCastFromVarchar(foldedFilter, /*floatingPointOnly=*/false);
+}
+
+// Filters of a table handle in the form the data source compiles them.
+struct ScanFilters {
+  // Subfield filters, including those extracted from the remaining filter.
+  // They compile into a cuDF AST.
+  common::SubfieldFilters subfieldFilters;
+
+  // Rest of the remaining filter, folded, or null if nothing is left. It
+  // compiles into a cuDF expression.
+  core::TypedExprPtr remainingFilter;
+
+  // Whether the remaining filter must run on the CPU data source, because it
+  // depends on a session setting the local QueryCtx lacks.
+  bool needsSessionQueryConfig{false};
+
+  // Fraction of rows to keep, from the table handle and the remaining filter.
+  double sampleRate{1};
+};
+
+ScanFilters splitAndFoldFilters(
+    const HiveTableHandle& tableHandle,
+    core::ExpressionEvaluator* expressionEvaluator,
+    core::QueryCtx* remainingFilterQueryCtx,
+    memory::MemoryPool* pool) {
+  ScanFilters filters;
+  for (const auto& [subfield, filter] : tableHandle.subfieldFilters()) {
+    filters.subfieldFilters.emplace(subfield.clone(), filter->clone());
+  }
+
+  // Extract single-column filters like "col = 'X'" or "col <> 'Y'" from the
+  // remaining filter into subfield filters, as the CPU data source does.
+  filters.sampleRate = tableHandle.sampleRate();
+  const auto remainingFilter =
+      facebook::velox::exec::ExprToSubfieldFilterParser::extractFilters(
+          tableHandle.remainingFilter(),
+          expressionEvaluator,
+          filters.subfieldFilters,
+          filters.sampleRate);
+
+  // Optimize (rewrites + constant folding) the remaining filter before
+  // evaluator selection so CudfFunctions never see scalar-only operand sets.
+  if (remainingFilter) {
+    filters.remainingFilter =
+        expression::optimize(remainingFilter, remainingFilterQueryCtx, pool);
+    filters.needsSessionQueryConfig =
+        needsSessionQueryConfig(remainingFilter, filters.remainingFilter);
+  }
+  return filters;
+}
+
+// Returns why the data source cannot scan with 'filters' on the GPU, or
+// std::nullopt if it can. cannotReadReason() and the constructor share it, so
+// that the connectors pick this data source only for a scan the constructor
+// accepts.
+std::optional<std::string> unsupportedFiltersReason(
+    const ScanFilters& filters,
+    core::QueryCtx* remainingFilterQueryCtx) {
+  // The cuDF data source does not sample rows.
+  if (filters.sampleRate < 1) {
+    return fmt::format("Sampling is not supported: {}", filters.sampleRate);
+  }
+  for (const auto& [subfield, filter] : filters.subfieldFilters) {
+    if (!canCreateAstFromSubfieldFilter(subfield, *filter)) {
+      return fmt::format(
+          "Subfield filter is not supported by the cuDF AST: {} {}",
+          subfield.toString(),
+          filter->toString());
+    }
+  }
+  if (filters.needsSessionQueryConfig) {
+    return fmt::format(
+        "Remaining filter that depends on a session setting is not supported: {}",
+        filters.remainingFilter->toString());
+  }
+  if (!filters.remainingFilter) {
+    return std::nullopt;
+  }
+  // The filter is evaluated over the columns read for it, so a filter that
+  // reads none has no rows to be evaluated over. A filter that folds to a
+  // constant needs no evaluation.
+  if (!filters.remainingFilter->isConstantKind() &&
+      referencedInputFields(filters.remainingFilter).empty()) {
+    return fmt::format(
+        "Remaining filter that references no column is not supported: {}",
+        filters.remainingFilter->toString());
+  }
+  // The filter is already folded, so pass no pool to skip folding again.
+  if (!canExprRunOnGpu(
+          filters.remainingFilter, remainingFilterQueryCtx, /*pool=*/nullptr)) {
+    return fmt::format(
+        "Remaining filter is not supported by cuDF: {}",
+        filters.remainingFilter->toString());
+  }
+  return std::nullopt;
+}
+
+// Returns true if cuDF is registered in this process and the catalog behind
+// 'connectorQueryCtx' did not turn it off through its 'cudf.enabled' session
+// property. An absent property means the process-wide CudfConfig default. A
+// connector sees only its catalog's session properties, never the query
+// config, which is why this can disagree with CudfDriverAdapter.
+// TODO: Default to the query's cudf.enabled instead of the process-wide value
+// once ConnectorQueryCtx exposes the session QueryConfig
+// (facebookincubator/velox#19476).
+bool cudfIsEnabledForCatalog(const ConnectorQueryCtx& connectorQueryCtx) {
+  if (!cudfIsRegistered()) {
+    return false;
+  }
+  return connectorQueryCtx.sessionProperties()->get<bool>(
+      CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled);
+}
+
 } // namespace
+
+std::optional<std::string> CudfHiveDataSource::cannotReadReason(
+    const RowTypePtr& outputType,
+    const ConnectorTableHandlePtr& tableHandle,
+    const ConnectorQueryCtx& connectorQueryCtx) {
+  if (!cudfIsEnabledForCatalog(connectorQueryCtx)) {
+    return fmt::format(
+        "cuDF is disabled by the session properties of the catalog being read, or by the process-wide default: {}",
+        tableHandle->connectorId());
+  }
+  if (!isTypeSupportedByCudf(outputType)) {
+    return fmt::format(
+        "Output type is not representable in cuDF: {}", outputType);
+  }
+  auto hiveTableHandle =
+      std::dynamic_pointer_cast<const HiveTableHandle>(tableHandle);
+  if (!hiveTableHandle) {
+    return fmt::format(
+        "Table handle that is not a Hive table handle is not supported: {}",
+        tableHandle->toString());
+  }
+
+  const auto queryCtx = makeRemainingFilterQueryCtx(connectorQueryCtx);
+  const auto filters = splitAndFoldFilters(
+      *hiveTableHandle,
+      connectorQueryCtx.expressionEvaluator(),
+      queryCtx.get(),
+      connectorQueryCtx.memoryPool());
+  return unsupportedFiltersReason(filters, queryCtx.get());
+}
 
 CudfHiveDataSource::CudfHiveDataSource(
     const RowTypePtr& outputType,
@@ -357,21 +596,16 @@ CudfHiveDataSource::CudfHiveDataSource(
     readColumnNames_.emplace_back(name);
   }
 
-  // Copy subfield filters.
-  for (const auto& [k, v] : tableHandle_->subfieldFilters()) {
-    subfieldFilters_.emplace(k.clone(), v->clone());
-  }
-
-  // Extract additional simple filters from remainingFilter (same as CPU path).
-  // This extracts single-column filters like "col = 'X'" or "col <> 'Y'" from
-  // complex expressions and adds them to subfieldFilters_ for pushdown.
-  double sampleRate = tableHandle_->sampleRate();
-  auto remainingFilter =
-      facebook::velox::connector::extractFiltersFromRemainingFilter(
-          tableHandle_->remainingFilter(),
-          expressionEvaluator_,
-          subfieldFilters_,
-          sampleRate);
+  optimizeQueryCtx_ = makeRemainingFilterQueryCtx(*connectorQueryCtx);
+  auto filters = splitAndFoldFilters(
+      *tableHandle_, expressionEvaluator_, optimizeQueryCtx_.get(), pool_);
+  const auto reason =
+      unsupportedFiltersReason(filters, optimizeQueryCtx_.get());
+  VELOX_CHECK(
+      !reason.has_value(),
+      "Table scan must run on the CPU data source: {}",
+      *reason);
+  subfieldFilters_ = std::move(filters.subfieldFilters);
 
   // A filter on a partition key decides for the whole split, so it is tested
   // per split instead of being compiled into the reader's filter.
@@ -397,33 +631,7 @@ CudfHiveDataSource::CudfHiveDataSource(
       readColumnNames_.emplace_back(field.toString());
     }
   }
-  // Optimize (rewrites + constant folding) the remaining filter before
-  // evaluator selection so CudfFunctions never see scalar-only operand sets.
-  // ConnectorQueryCtx exposes no session QueryConfig, only the session time
-  // zone and whether to apply it, so folding, and the initialize() of the
-  // evaluators built from the folded filter, run against a local QueryCtx
-  // carrying those two settings and defaults for the rest. Folding touches
-  // only deterministic functions, so start_time, read by current_date, now and
-  // localtime, cannot change a fold; a setting left at its default here, such
-  // as the rendering of TIMESTAMP WITH TIME ZONE as VARCHAR, would.
-  // TODO: Fold through the session's evaluator once expression::optimize has
-  // an ExpressionEvaluator overload (facebookincubator/velox#17898), and take
-  // the config createCudfExpression needs from ConnectorQueryCtx once it
-  // exposes it (facebookincubator/velox#19476).
-  std::unordered_map<std::string, std::string> sessionSettings{
-      {core::QueryConfig::kAdjustTimestampToTimezone,
-       connectorQueryCtx->adjustTimestampToTimezone() ? "true" : "false"}};
-  // An empty time zone is not a valid setting; leaving it unset means UTC.
-  if (!connectorQueryCtx->sessionTimezone().empty()) {
-    sessionSettings.emplace(
-        core::QueryConfig::kSessionTimezone,
-        connectorQueryCtx->sessionTimezone());
-  }
-  optimizeQueryCtx_ = core::QueryCtx::create(
-      nullptr, core::QueryConfig{std::move(sessionSettings)});
-  optimizedRemainingFilter_ = remainingFilter
-      ? expression::optimize(remainingFilter, optimizeQueryCtx_.get(), pool_)
-      : nullptr;
+  optimizedRemainingFilter_ = std::move(filters.remainingFilter);
   if (const auto constantFilter =
           std::dynamic_pointer_cast<const core::ConstantTypedExpr>(
               optimizedRemainingFilter_)) {
@@ -433,31 +641,11 @@ CudfHiveDataSource::CudfHiveDataSource(
     optimizedRemainingFilter_ = nullptr;
   }
   if (optimizedRemainingFilter_) {
-    // The local config above carries no cast setting, so a cast from VARCHAR
-    // compiled against it follows Presto's strict rules in a session that sets
-    // legacy_cast or cast_string_to_floating_point_lenient_inf_nan, and a
-    // TRY_CAST would drop the rows those settings accept.
-    // TODO: Keep such a scan on the CPU data source instead, once the
-    // connector sees the session config and checks the filter the way
-    // canExprRunOnGpu() does before choosing a data source
-    // (facebookincubator/velox#19476, facebookincubator/velox#18238).
-    if (containsCastFromVarchar(
-            optimizedRemainingFilter_, /*floatingPointOnly=*/false)) {
-      VELOX_UNSUPPORTED(
-          "Remaining filter with a cast from VARCHAR is not supported: {}",
-          optimizedRemainingFilter_->toString());
-    }
     // Add fields referenced by the filter to the columns to read. Collect from
     // the optimized expression since folding may drop branches and the columns
     // they reference. Read-column order does not affect results: the data
     // source projects its output to the requested output type.
     const auto filterFields = referencedInputFields(optimizedRemainingFilter_);
-    // The filter is evaluated over the columns read for it, so a filter that
-    // reads none has no rows to be evaluated over.
-    VELOX_USER_CHECK(
-        !filterFields.empty(),
-        "Remaining filter that references no column is not supported: {}",
-        optimizedRemainingFilter_->toString());
     for (const auto& name : filterFields) {
       // A partition key is materialized before the filter runs.
       if (const auto* partitionKey = partitionKeyHandle(name)) {
@@ -485,15 +673,22 @@ CudfHiveDataSource::CudfHiveDataSource(
         optimizeQueryCtx_->queryConfig());
   }
 
-  // Keep a logical-width AST for filters that must run after the Parquet read.
-  // A second AST with split-specific physical widths is built after reading
-  // each Parquet footer.
+  // Keep an AST with logical decimal widths for filters that must run after the
+  // Parquet read. addSplit() rebuilds it at each file's timestamp units and,
+  // for decimal filters, builds a second AST with physical widths for pushdown.
   if (!subfieldFilters_.empty()) {
     auto const readerFilterType = getTableRowType();
     hasDecimalSubfieldFilter_ =
         hasDecimalSubfieldFilter(subfieldFilters_, readerFilterType);
+    hasTimestampSubfieldFilter_ =
+        hasTimestampSubfieldFilter(subfieldFilters_, readerFilterType);
     subfieldFilterAst_ = &createAstFromSubfieldFilters(
-        subfieldFilters_, subfieldTree_, subfieldScalars_, readerFilterType);
+        subfieldFilters_,
+        subfieldTree_,
+        subfieldScalars_,
+        readerFilterType,
+        {.timestampType = constantTimestampType(
+             *cudfHiveConfig_, connectorQueryCtx_->sessionProperties())});
   }
 
   {
@@ -531,46 +726,48 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
 }
 
 void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
-  // Dynamic cast split to `CudfHiveConnectorSplit`
-  if (std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split)) {
-    split_ = std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split);
-    return;
+  if (auto cudfSplit =
+          std::dynamic_pointer_cast<CudfHiveConnectorSplit>(split)) {
+    split_ = std::move(cudfSplit);
+  } else {
+    // Convert `HiveConnectorSplit` to `CudfHiveConnectorSplit`
+    auto hiveSplit = checkedPointerCast<hive::HiveConnectorSplit>(split);
+
+    // Remove "file:" prefix from the file path if present
+    std::string cleanedPath = hiveSplit->filePath;
+    constexpr std::string_view kFilePrefix = "file:";
+    constexpr std::string_view kS3APrefix = "s3a:";
+    if (cleanedPath.compare(0, kFilePrefix.size(), kFilePrefix) == 0) {
+      cleanedPath = cleanedPath.substr(kFilePrefix.size());
+    } else if (cleanedPath.compare(0, kS3APrefix.size(), kS3APrefix) == 0) {
+      // KvikIO does not support "s3a:" prefix. We need to translate it to
+      // "s3:".
+      cleanedPath.erase(kS3APrefix.size() - 2, 1);
+    }
+
+    auto cudfHiveSplitBuilder = CudfHiveConnectorSplitBuilder(cleanedPath)
+                                    .fileFormat(hiveSplit->fileFormat)
+                                    .start(hiveSplit->start)
+                                    .length(hiveSplit->length)
+                                    .connectorId(hiveSplit->connectorId)
+                                    .splitWeight(hiveSplit->splitWeight);
+    for (auto const& infoColumn : hiveSplit->infoColumns) {
+      cudfHiveSplitBuilder.infoColumn(infoColumn.first, infoColumn.second);
+    }
+    for (const auto& [name, value] : hiveSplit->partitionKeys) {
+      cudfHiveSplitBuilder.partitionKey(name, value);
+    }
+    if (hiveSplit->properties.has_value()) {
+      cudfHiveSplitBuilder.fileProperties(hiveSplit->properties.value());
+    }
+    split_ = cudfHiveSplitBuilder.build();
   }
 
-  // Convert `HiveConnectorSplit` to `CudfHiveConnectorSplit`
-  auto hiveSplit = checkedPointerCast<hive::HiveConnectorSplit>(split);
-
+  // TODO: Remove once the Nimble reader lands.
   VELOX_CHECK_EQ(
-      hiveSplit->fileFormat,
+      split_->fileFormat,
       dwio::common::FileFormat::PARQUET,
-      "Unsupported file format for conversion from HiveConnectorSplit to CudfHiveConnectorSplit");
-
-  // Remove "file:" prefix from the file path if present
-  std::string cleanedPath = hiveSplit->filePath;
-  constexpr std::string_view kFilePrefix = "file:";
-  constexpr std::string_view kS3APrefix = "s3a:";
-  if (cleanedPath.compare(0, kFilePrefix.size(), kFilePrefix) == 0) {
-    cleanedPath = cleanedPath.substr(kFilePrefix.size());
-  } else if (cleanedPath.compare(0, kS3APrefix.size(), kS3APrefix) == 0) {
-    // KvikIO does not support "s3a:" prefix. We need to translate it to "s3:".
-    cleanedPath.erase(kS3APrefix.size() - 2, 1);
-  }
-
-  auto cudfHiveSplitBuilder = CudfHiveConnectorSplitBuilder(cleanedPath)
-                                  .start(hiveSplit->start)
-                                  .length(hiveSplit->length)
-                                  .connectorId(hiveSplit->connectorId)
-                                  .splitWeight(hiveSplit->splitWeight);
-  for (auto const& infoColumn : hiveSplit->infoColumns) {
-    cudfHiveSplitBuilder.infoColumn(infoColumn.first, infoColumn.second);
-  }
-  for (const auto& [name, value] : hiveSplit->partitionKeys) {
-    cudfHiveSplitBuilder.partitionKey(name, value);
-  }
-  if (hiveSplit->properties.has_value()) {
-    cudfHiveSplitBuilder.fileProperties(hiveSplit->properties.value());
-  }
-  split_ = cudfHiveSplitBuilder.build();
+      "Unsupported file format for CudfHiveConnectorSplit");
 
   VLOG(1) << "Adding split " << split_->toString();
 }
@@ -599,7 +796,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   // An empty split has no footer to build the filter from.
-  if (hasDecimalSubfieldFilter_ and
+  if ((hasDecimalSubfieldFilter_ or hasTimestampSubfieldFilter_) and
       not cudfSplitReader_->fileMetaDatas().empty()) {
     const auto& fileMetadatas = cudfSplitReader_->fileMetaDatas();
     const auto readerFilterType = getTableRowType();
@@ -607,19 +804,49 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
     const auto fileColumnNamesReadAsLowerCase =
         hiveConfig.isFileColumnNamesReadAsLowerCase(
             connectorQueryCtx_->sessionProperties());
-    pushdownFilterTree_ = cudf::ast::tree{};
-    pushdownFilterScalars_.clear();
-    const auto decimalTypes = parquetDecimalTypes(
-        fileMetadatas.front().schema,
-        readerFilterType,
-        fileColumnNamesReadAsLowerCase);
-    const auto& filter = createAstFromSubfieldFilters(
-        subfieldFilters_,
-        pushdownFilterTree_,
-        pushdownFilterScalars_,
-        readerFilterType,
-        &decimalTypes);
-    cudfSplitReader_->setPushdownFilter(&filter);
+    const auto timestampType = constantTimestampType(
+        *cudfHiveConfig_, connectorQueryCtx_->sessionProperties());
+    SubfieldFilterTimestampTypes timestampTypes;
+    if (hasTimestampSubfieldFilter_) {
+      const auto& schema = fileMetadatas.front().schema;
+      const auto readType = parquetTimestampReadType(schema, timestampType);
+      timestampTypes =
+          parquetTimestampTypes(schema, fileColumnNamesReadAsLowerCase);
+      if (readType.id() != cudf::type_id::EMPTY) {
+        for (auto& [_, type] : timestampTypes) {
+          type = readType.id();
+        }
+      }
+      subfieldTree_ = cudf::ast::tree{};
+      subfieldScalars_.clear();
+      subfieldFilterAst_ = &createAstFromSubfieldFilters(
+          subfieldFilters_,
+          subfieldTree_,
+          subfieldScalars_,
+          readerFilterType,
+          {.timestampTypes = &timestampTypes, .timestampType = timestampType});
+      cudfSplitReader_->setNativeTimestampFilter(subfieldFilterAst_, readType);
+    }
+    // Without a decimal filter, the pushdown AST would match the one above.
+    if (!hasDecimalSubfieldFilter_) {
+      cudfSplitReader_->setPushdownFilter(subfieldFilterAst_);
+    } else {
+      pushdownFilterTree_ = cudf::ast::tree{};
+      pushdownFilterScalars_.clear();
+      const auto decimalTypes = parquetDecimalTypes(
+          fileMetadatas.front().schema,
+          readerFilterType,
+          fileColumnNamesReadAsLowerCase);
+      const auto& filter = createAstFromSubfieldFilters(
+          subfieldFilters_,
+          pushdownFilterTree_,
+          pushdownFilterScalars_,
+          readerFilterType,
+          {.decimalTypes = &decimalTypes,
+           .timestampTypes = &timestampTypes,
+           .timestampType = timestampType});
+      cudfSplitReader_->setPushdownFilter(&filter);
+    }
   }
   cudfSplitReader_->prepareSplit(runtimeStats_);
 
@@ -654,6 +881,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
         .filename = split_->filePath,
         .tokenProvider = connectorQueryCtx_->fsTokenProvider()};
     auto fileProperties = FileProperties{};
+    fileProperties.cancellationToken = connectorQueryCtx_->cancellationToken();
     auto const fileHandleCachePtr = fileHandleFactory_->generate(
         fileHandleKey, &fileProperties, ioStats_ ? ioStats_.get() : nullptr);
     if (fileHandleCachePtr.get() and fileHandleCachePtr.get()->file) {
@@ -773,7 +1001,10 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     auto originalTable =
         std::make_unique<cudf::table>(std::move(cudfTableColumns));
     cudfTable = cudf::apply_retention_mask(
-        *originalTable, asView(filterResult), stream, get_output_mr());
+        *originalTable,
+        asView(filterResult),
+        stream,
+        withTempMr(get_output_mr()));
     nRows = cudfTable->num_rows();
   }
   totalRemainingFilterTime_.fetch_add(
@@ -808,9 +1039,10 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     for (const auto index : outputIndices) {
       auto& column = columns[index];
       outputColumns.push_back(
-          --remainingUses[index] == 0 ? std::move(column)
-                                      : std::make_unique<cudf::column>(
-                                            *column, stream, get_output_mr()));
+          --remainingUses[index] == 0
+              ? std::move(column)
+              : std::make_unique<cudf::column>(
+                    *column, stream, withTempMr(get_output_mr())));
     }
     cudfTable = std::make_unique<cudf::table>(std::move(outputColumns));
   } else if (outputType_->size() < cudfTable->num_columns()) {
@@ -824,9 +1056,12 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
     cudfTable = std::make_unique<cudf::table>(std::move(outputColumns));
   }
 
-  // TODO (dm): Should we only enable table scan if cudf is registered?
-  // Earlier we could enable cudf table scans without using other cudf operators
-  // We still can, but I'm wondering if this is the right thing to do
+  // Only a cuDF connector constructs this data source, and only when
+  // cudfIsEnabledForCatalog() held, so cuDF was registered when the scan
+  // started. The host branches below are reached only if unregisterCudf() runs
+  // while this scan does, which is not supported: it leaves the operators this
+  // driver was already compiled with, so they would be handed a host vector,
+  // and it resets memory resources the scan's stream is still using.
   RowVectorPtr output;
   if (cudfIsRegistered()) {
     output = std::make_shared<CudfVector>(
@@ -952,7 +1187,8 @@ CudfHiveDataSource::makePartitionKeyScalars(cuda::stream_ref stream) const {
     scalars.push_back(makeScalarFromConstantExpr(
         std::make_shared<core::ConstantTypedExpr>(constant),
         pool_,
-        partitionKey.type->isTimestamp() ? timestampType : std::nullopt,
+        partitionKey.type->isTimestamp() ? std::make_optional(timestampType)
+                                         : std::nullopt,
         stream));
   }
   return scalars;
@@ -971,7 +1207,8 @@ CudfHiveDataSource::makePartitionKeyColumns(
   columns.reserve(partitionKeyScalars_.size());
   for (const auto& scalar : partitionKeyScalars_) {
     columns.push_back(
-        cudf::make_column_from_scalar(*scalar, numRows, stream, mr));
+        cudf::make_column_from_scalar(
+            *scalar, numRows, stream, withTempMr(mr)));
   }
   return columns;
 }

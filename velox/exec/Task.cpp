@@ -24,7 +24,9 @@
 #include <string>
 
 #include <folly/Conv.h>
+#include <folly/container/F14Map.h>
 
+#include "velox/common/EnumDefine.h"
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/file/FileSystems.h"
@@ -265,10 +267,6 @@ class QueueSplitsStore : public SplitsStore {
     future = makeFuture();
     return false;
   }
-
-  bool allSplitsConsumed() const override {
-    return noMoreSplits_ && splits_.empty();
-  }
 };
 
 // Identifies the split sources consumed by a pipeline, including an index
@@ -309,19 +307,21 @@ void noMoreSplitsForStore(
 
 } // namespace
 
-std::string executionModeString(Task::ExecutionMode mode) {
-  switch (mode) {
-    case Task::ExecutionMode::kSerial:
-      return "Serial";
-    case Task::ExecutionMode::kParallel:
-      return "Parallel";
-    default:
-      return fmt::format("Unknown {}", static_cast<int>(mode));
-  }
+namespace {
+const auto& executionModeNames() {
+  static const folly::F14FastMap<Task::ExecutionMode, std::string_view> kNames =
+      {
+          {Task::ExecutionMode::kSerial, "Serial"},
+          {Task::ExecutionMode::kParallel, "Parallel"},
+      };
+  return kNames;
 }
+} // namespace
+
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(Task, ExecutionMode, executionModeNames)
 
 std::ostream& operator<<(std::ostream& out, Task::ExecutionMode mode) {
-  return out << executionModeString(mode);
+  return out << Task::toName(mode);
 }
 
 std::string taskStateString(TaskState state) {
@@ -407,6 +407,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   return Task::create(
@@ -420,6 +421,7 @@ std::shared_ptr<Task> Task::create(
       memoryArbitrationPriority,
       std::move(spillDiskOpts),
       std::move(onError),
+      std::move(onObserved),
       fixedPointOptions,
       nested);
 }
@@ -435,6 +437,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   VELOX_CHECK_NOT_NULL(planFragment.planNode);
@@ -458,6 +461,12 @@ std::shared_ptr<Task> Task::create(
         }
         return false;
       });
+  if (onObserved == nullptr) {
+    VELOX_USER_CHECK_NULL(
+        core::PlanNode::findFirstNode<core::ObserveNode>(
+            planFragment.planNode.get()),
+        "A plan with an ObserveNode must be given an onObserved callback");
+  }
 
   auto task = std::shared_ptr<Task>(new Task(
       taskId,
@@ -468,9 +477,11 @@ std::shared_ptr<Task> Task::create(
       std::move(consumerSupplier),
       memoryArbitrationPriority,
       std::move(onError),
+      std::move(onObserved),
       nested != nullptr ? nested->state : std::weak_ptr<PersistentState>{},
       nested != nullptr ? nested->statePool : nullptr,
-      nested != nullptr ? nested->ownerDeletionLatch : nullptr));
+      nested != nullptr ? nested->ownerDeletionLatch : nullptr,
+      nested != nullptr ? nested->uniqueRowIdPool : nullptr));
   if (fixedPoint != nullptr) {
     task->fixedPoint_ = std::make_unique<FixedPointLoop>(
         task.get(),
@@ -493,9 +504,11 @@ Task::Task(
     ConsumerSupplier consumerSupplier,
     int32_t memoryArbitrationPriority,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     std::weak_ptr<PersistentState> fixedPointState,
     std::shared_ptr<memory::MemoryPool> fixedPointStatePool,
-    std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch)
+    std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch,
+    std::shared_ptr<std::atomic_int64_t> uniqueRowIdPool)
     : uuid_{makeUuid()},
       taskId_(taskId),
       destination_(destination),
@@ -506,12 +519,17 @@ Task::Task(
       firstNodeNotSupportingBarrier_(
           planFragment_.firstNodeNotSupportingBarrier()),
       traceCtx_(maybeMakeTraceCtx()),
+      uniqueRowIdPool_(
+          uniqueRowIdPool != nullptr
+              ? std::move(uniqueRowIdPool)
+              : std::make_shared<std::atomic_int64_t>(0)),
       consumerSupplier_(std::move(consumerSupplier)),
       fixedPointState_(std::move(fixedPointState)),
       fixedPointStatePool_(std::move(fixedPointStatePool)),
       deletionLatch_(
           std::make_shared<TaskDeletionLatch>(std::move(ownerDeletionLatch))),
       onError_(std::move(onError)),
+      onObserved_(std::move(onObserved)),
       splitsStates_(buildSplitStates(planFragment_.planNode)) {
   ++numCreatedTasks_;
   // NOTE: the executor must not be folly::InlineLikeExecutor for parallel
@@ -740,7 +758,7 @@ uint64_t Task::timeSinceStartMsLocked() const {
 SplitsState& Task::getPlanNodeSplitsStateLocked(
     const core::PlanNodeId& planNodeId) {
   auto it = splitsStates_.find(planNodeId);
-  if (FOLLY_LIKELY(it != splitsStates_.end())) {
+  if (it != splitsStates_.end()) [[likely]] {
     return it->second;
   }
 
@@ -1259,6 +1277,18 @@ void Task::start(uint32_t maxDrivers, uint32_t concurrentSplitGroups) {
           maxDrivers, [self = shared_from_this()](std::exception_ptr error) {
             self->setError(error);
           });
+    }
+
+    // A task with no split groups has no grouped driver to trigger completion.
+    // Recheck split notifications received before driver factories were
+    // created.
+    bool allFinished{false};
+    {
+      std::lock_guard<std::timed_mutex> lock(mutex_);
+      allFinished = isRunningLocked() && checkNoMoreSplitGroupsLocked();
+    }
+    if (allFinished) {
+      terminate(TaskState::kFinished);
     }
   } catch (const std::exception&) {
     if (isRunning()) {
@@ -1812,8 +1842,6 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
             std::move(self->allDriversClosedPromises_));
       }
 
-      allFinished = self->checkIfFinishedLocked();
-
       // Check if a split group is finished.
       if (splitGroupState.numRunningDrivers == 0) {
         if (splitGroupId != kUngroupedGroupId) {
@@ -1826,6 +1854,7 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
           splitGroupState.clear();
         }
       }
+      allFinished = self->checkIfFinishedLocked();
       foundDriver = true;
       break;
     }
@@ -2620,31 +2649,6 @@ bool Task::hasMixedExecutionGroupJoin(
   return probeAnyGroupedLeaf != buildAnyGroupedLeaf;
 }
 
-bool Task::allSplitsConsumedHelper(const core::PlanNode* planNode) const {
-  if (planNode->sources().empty()) {
-    const auto& planNodeId = planNode->id();
-    VELOX_CHECK_NE(splitsStates_.count(planNodeId), 0);
-    for (const auto& [_, splitsStore] :
-         splitsStates_.at(planNodeId).groupSplitsStores) {
-      if (splitsStore && !splitsStore->allSplitsConsumed()) {
-        return false;
-      }
-    }
-    return splitsStates_.at(planNodeId).noMoreSplits;
-  }
-  for (const auto& upstreamNode : planNode->sources()) {
-    if (!allSplitsConsumedHelper(upstreamNode.get())) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool Task::allSplitsConsumed(const core::PlanNode* planNode) const {
-  std::lock_guard<std::timed_mutex> l(mutex_);
-  return allSplitsConsumedHelper(planNode);
-}
-
 bool Task::isRunning() const {
   std::lock_guard<std::timed_mutex> l(mutex_);
   return isRunningLocked();
@@ -2741,7 +2745,6 @@ bool Task::checkIfFinishedLocked() {
     return false;
   }
 
-  // TODO Add support for terminating processing early in grouped execution.
   bool allFinished = numFinishedDrivers_ == numTotalDrivers_;
   if (!allFinished && isUngroupedExecution()) {
     const auto outputPipelineId = getOutputPipelineId();
@@ -2749,6 +2752,15 @@ bool Task::checkIfFinishedLocked() {
         numDrivers(outputPipelineId)) {
       allFinished = true;
     }
+  } else if (
+      !allFinished && isGroupedExecution() && numDriversPerSplitGroup_ != 0 &&
+      driverFactories_[getOutputPipelineId()]->groupedExecution &&
+      numRunningSplitGroups_ == 0 && queuedSplitGroups_.empty() &&
+      allNodesReceivedNoMoreSplitsMessageLocked()) {
+    // Task termination releases shared build pipelines that outlive the final
+    // probe group. Partitioned output delays termination until downstream
+    // consumers drain it, so those pipelines can retain resources meanwhile.
+    allFinished = true;
   }
 
   if (allFinished) {
@@ -3325,8 +3337,23 @@ ContinueFuture Task::makeFinishFutureLocked(const char* comment) {
   return std::move(future);
 }
 
-void Task::addOperatorStats(OperatorStats& stats) {
+void Task::addOperatorStats(Operator& op) {
+  // Takes the operator's stats under 'mutex_' so that taskStats() counts them
+  // exactly once: in the operator or in 'taskStats_'.
   std::lock_guard<std::timed_mutex> l(mutex_);
+  auto stats = op.stats(true);
+  stats.numDrivers = 1;
+
+  // This driver's CPU time for the operator. Aggregated across drivers, the
+  // max is the CPU time of the longest running driver.
+  const uint64_t operatorCpuNanos = stats.addInputTiming.cpuNanos +
+      stats.getOutputTiming.cpuNanos + stats.finishTiming.cpuNanos +
+      stats.isBlockedTiming.cpuNanos;
+  if (operatorCpuNanos > 0) {
+    stats.runtimeStats[std::string(OperatorStats::kDriverCpuTime)] =
+        RuntimeMetric(operatorCpuNanos, RuntimeCounter::Unit::kNanos);
+  }
+
   VELOX_CHECK(
       stats.pipelineId >= 0 &&
       stats.pipelineId < taskStats_.pipelineStats.size());
@@ -3477,14 +3504,10 @@ TaskStats Task::taskStats() const {
       taskStats.outputBufferStats = manager->stats(taskId_);
     }
   }
-  return taskStats;
-}
-
-std::optional<FixedPointExecutionStats> Task::fixedPointExecutionStats() const {
-  if (fixedPoint_ == nullptr) {
-    return std::nullopt;
+  if (fixedPoint_ != nullptr) {
+    fixedPoint_->addStats(taskStats);
   }
-  return fixedPoint_->executionStats();
+  return taskStats;
 }
 
 bool Task::getLongRunningOpCalls(
@@ -3650,7 +3673,7 @@ ContinueFuture Task::allDriversClosedFuture() {
 
 std::string Task::printPlanWithStats(bool includeCustomStats) const {
   return exec::printPlanWithStats(
-      *planFragment_.planNode, taskStats_, includeCustomStats);
+      *planFragment_.planNode, taskStats(), includeCustomStats);
 }
 
 std::string Task::toString() const {
@@ -3946,6 +3969,16 @@ void Task::setError(const std::exception_ptr& exception) {
   }
 }
 
+void Task::publishObserved(
+    const core::PlanNodeId& planNodeId,
+    const RowVector& partial) const {
+  VELOX_CHECK_NOT_NULL(
+      onObserved_,
+      "Task has no onObserved callback for ObserveNode: {}",
+      planNodeId);
+  onObserved_(planNodeId, partial);
+}
+
 void Task::setError(const std::string& message) {
   // The only way to acquire an std::exception_ptr is via throw and
   // std::current_exception().
@@ -4194,7 +4227,7 @@ ContinueFuture Task::requestPause() {
 }
 
 bool Task::pauseRequested(ContinueFuture* future) {
-  if (FOLLY_LIKELY(future == nullptr)) {
+  if (future == nullptr) [[likely]] {
     // It is ok to return 'pauseRequested_' without a mutex lock if user doesn't
     // want to wait for task to resume.
     return pauseRequested_;
@@ -4359,7 +4392,7 @@ uint64_t Task::MemoryReclaimer::reclaim(
     uint64_t maxWaitMs,
     memory::MemoryReclaimer::Stats& stats) {
   auto task = ensureTask();
-  if (FOLLY_UNLIKELY(task == nullptr)) {
+  if (task == nullptr) [[unlikely]] {
     return 0;
   }
   VELOX_CHECK_EQ(task->pool()->name(), pool->name());
@@ -4443,7 +4476,7 @@ void Task::MemoryReclaimer::abort(
     memory::MemoryPool* pool,
     const std::exception_ptr& error) {
   auto task = ensureTask();
-  if (FOLLY_UNLIKELY(task == nullptr)) {
+  if (task == nullptr) [[unlikely]] {
     return;
   }
   VELOX_CHECK_EQ(task->pool()->name(), pool->name());

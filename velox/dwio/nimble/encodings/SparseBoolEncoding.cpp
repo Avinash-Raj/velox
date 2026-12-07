@@ -103,6 +103,21 @@ SparseBoolEncoding::SparseBoolEncoding(
   reset();
 }
 
+bool SparseBoolEncoding::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  const auto indicesOffset = this->dataOffset() + kPrefixSize;
+  NIMBLE_CHECK_FILE_GE(
+      data.size(), indicesOffset, "Truncated sparse bool encoding");
+  sparseValue_ = static_cast<bool>(data[this->dataOffset()]);
+  indices_ = detail::BufferedEncoding<uint32_t, 32>{rebindChild(
+      data.substr(indicesOffset),
+      stringBufferFactory,
+      indices_.releaseEncoding())};
+  reset();
+  return true;
+}
+
 void SparseBoolEncoding::reset() {
   row_ = 0;
   indices_.reset();
@@ -319,11 +334,10 @@ SparseBoolEncoding::SliceResult SparseBoolEncoding::sliceAndCount(
     uint32_t length,
     Buffer& buffer,
     const Encoding::Options& options) {
-  const auto sourceRowCount =
-      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount);
-  NIMBLE_CHECK_LE(offset, sourceRowCount);
-  NIMBLE_CHECK_LE(length, sourceRowCount - offset);
-  NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
+  EncodingPrefix::checkSliceRange(
+      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount),
+      offset,
+      length);
 
   const auto payload = encoded.substr(
       EncodingPrefix::prefixSize(encoded, options.useVarintRowCount));

@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Filter.h"
@@ -31,6 +32,7 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -181,6 +183,11 @@ class SubfieldFilterAstTest : public OperatorTestBase {
             veloxExpected = filter.testBytes(sv.data(), sv.size());
             break;
           }
+          case TypeKind::TIMESTAMP: {
+            auto v = fieldVec->asFlatVector<Timestamp>()->valueAt(i);
+            veloxExpected = filter.testTimestamp(v);
+            break;
+          }
           default:
             veloxExpected = true;
         }
@@ -208,7 +215,12 @@ class SubfieldFilterAstTest : public OperatorTestBase {
     cudf::ast::tree tree;
     std::vector<std::unique_ptr<cudf::scalar>> scalars;
     const auto& expr = createAstFromSubfieldFilter(
-        subfield, filter, tree, scalars, rowType, &decimalTypes);
+        subfield,
+        filter,
+        tree,
+        scalars,
+        rowType,
+        {.decimalTypes = &decimalTypes});
     for (const auto& scalar : scalars) {
       EXPECT_EQ(scalar->type().id(), physicalType);
       if (cudf::is_fixed_point(cudf::data_type{physicalType})) {
@@ -230,6 +242,63 @@ class SubfieldFilterAstTest : public OperatorTestBase {
     const auto& expr =
         createAstFromSubfieldFilter(subfield, filter, tree, scalars, rowType);
     testFilterExecution(rowType, name, filter, vector, expr);
+  }
+
+  // Checks that 'filter' on c0 read as timestamp 'unit' converts to a
+  // predicate applying 'valueOp', under the null check of a null-allowing
+  // filter, with 'numScalars' literals, and matches Filter::testTimestamp().
+  void assertTimestampFilterShape(
+      const common::Filter& filter,
+      cudf::type_id unit,
+      cudf::ast::ast_operator valueOp,
+      std::optional<size_t> numScalars) {
+    using Op = cudf::ast::ast_operator;
+    SCOPED_TRACE(
+        fmt::format("{} as {}", filter.toString(), static_cast<int32_t>(unit)));
+    auto& config = CudfConfig::getInstance();
+    const auto originalUnit = config.timestampUnit;
+    SCOPE_EXIT {
+      config.timestampUnit = originalUnit;
+    };
+    // The column is built in, and holds whole ticks of, 'unit'.
+    config.timestampUnit = unit;
+    const auto rowType = ROW({"c0"}, {TIMESTAMP()});
+    const auto vector = makeRowVector(
+        {"c0"},
+        {makeNullableFlatVector<Timestamp>(
+            {Timestamp(-2, 0),
+             Timestamp(-1, 0),
+             Timestamp(0, 0),
+             Timestamp(1, 0),
+             Timestamp(2, 0),
+             Timestamp(
+                 -1,
+                 unit == cudf::type_id::TIMESTAMP_NANOSECONDS ? 1 : 1'000'000),
+             std::nullopt})});
+    const common::Subfield subfield("c0");
+    cudf::ast::tree tree;
+    std::vector<std::unique_ptr<cudf::scalar>> scalars;
+    const auto& expr = createAstFromSubfieldFilter(
+        subfield, filter, tree, scalars, rowType, {.timestampType = unit});
+    const auto* root = dynamic_cast<const cudf::ast::operation*>(&expr);
+    ASSERT_NE(root, nullptr);
+    if (filter.testNull()) {
+      ASSERT_EQ(root->get_operator(), Op::NULL_LOGICAL_OR);
+      root = dynamic_cast<const cudf::ast::operation*>(
+          &root->get_operands()[1].get());
+      ASSERT_NE(root, nullptr);
+    }
+    EXPECT_EQ(root->get_operator(), valueOp);
+    if (valueOp == Op::NOT) {
+      const auto* operand = dynamic_cast<const cudf::ast::operation*>(
+          &root->get_operands()[0].get());
+      ASSERT_NE(operand, nullptr);
+      EXPECT_EQ(operand->get_operator(), Op::IS_NULL);
+    }
+    if (numScalars) {
+      EXPECT_EQ(scalars.size(), *numScalars);
+    }
+    testFilterExecution(rowType, "c0", filter, vector, expr);
   }
 };
 
@@ -702,6 +771,32 @@ TEST_F(SubfieldFilterAstTest, detectsDecimalFilters) {
   EXPECT_TRUE(hasDecimalSubfieldFilter(filters, rowType));
 }
 
+TEST_F(SubfieldFilterAstTest, detectsTimestampFilters) {
+  const auto rowType = ROW({{"integer", BIGINT()}, {"timestamp", TIMESTAMP()}});
+  auto filters =
+      common::test::SubfieldFiltersBuilder()
+          .add("integer", std::make_unique<common::BigintRange>(0, 1, false))
+          .add("timestamp", std::make_unique<common::IsNotNull>())
+          .build();
+  EXPECT_FALSE(hasTimestampSubfieldFilter(filters, rowType));
+
+  filters = common::test::SubfieldFiltersBuilder()
+                .add("timestamp", common::Filter::greaterThan(Timestamp(0, 0)))
+                .build();
+  EXPECT_TRUE(hasTimestampSubfieldFilter(filters, rowType));
+
+  std::vector<std::unique_ptr<common::Filter>> ranges;
+  ranges.push_back(common::Filter::lessThan(Timestamp(0, 0)));
+  ranges.push_back(common::Filter::greaterThan(Timestamp(0, 0)));
+  filters =
+      common::test::SubfieldFiltersBuilder()
+          .add(
+              "timestamp",
+              std::make_unique<common::MultiRange>(std::move(ranges), false))
+          .build();
+  EXPECT_TRUE(hasTimestampSubfieldFilter(filters, rowType));
+}
+
 TEST_F(SubfieldFilterAstTest, physicalPushdownAndLogicalDeferredDecimals) {
   namespace iceberg = cudf_velox::connector::hive::iceberg;
   using Op = cudf::ast::ast_operator;
@@ -721,9 +816,9 @@ TEST_F(SubfieldFilterAstTest, physicalPushdownAndLogicalDeferredDecimals) {
       -> const cudf::ast::expression& {
     const auto& injected = tree.push(cudf::ast::column_reference{0});
     const auto& lhs = createAstFromSubfieldFilter(
-        subfield, negative, tree, scalars, rowType, types);
+        subfield, negative, tree, scalars, rowType, {.decimalTypes = types});
     const auto& rhs = createAstFromSubfieldFilter(
-        subfield, positive, tree, scalars, rowType, types);
+        subfield, positive, tree, scalars, rowType, {.decimalTypes = types});
     const auto& conjunction =
         tree.push(cudf::ast::operation{Op::NULL_LOGICAL_AND, injected, lhs});
     return tree.push(
@@ -742,10 +837,10 @@ TEST_F(SubfieldFilterAstTest, physicalPushdownAndLogicalDeferredDecimals) {
   ASSERT_NE(pushed.pushedExpr, nullptr);
   ASSERT_NE(deferred.deferredExpr, nullptr);
   EXPECT_TRUE(pushed.requiresSplitSpecificDecimalTypes);
-  const auto fileRows = makeRowVector(
-      {"price"},
-      {makeNullableFlatVector<int64_t>(
-          {-500, 100, 200, std::nullopt}, DECIMAL(7, 2))});
+  const auto fileRows = makeNamedRowVector(
+      "price",
+      makeNullableFlatVector<int64_t>(
+          {-500, 100, 200, std::nullopt}, DECIMAL(7, 2)));
   const auto accepted = common::createBigintValues({-500, 100}, false);
   testFilterExecution(
       fileRows->rowType(),
@@ -1527,13 +1622,15 @@ TEST_F(SubfieldFilterAstTest, multiRangeMixedFilters) {
 TEST_F(SubfieldFilterAstTest, emptyMultiRangeThrows) {
   auto rowType = ROW({{"c0", DOUBLE()}});
 
-  // MultiRange with empty filter list should throw.
+  // MultiRange with empty filter list should throw, and the GPU scan check
+  // should reject it.
   auto filter = std::make_unique<common::MultiRange>(
       std::vector<std::unique_ptr<common::Filter>>{}, /*nullAllowed*/ false);
 
   common::Subfield subfield("c0");
   cudf::ast::tree tree;
   std::vector<std::unique_ptr<cudf::scalar>> scalars;
+  EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, *filter));
   EXPECT_THROW(
       createAstFromSubfieldFilter(subfield, *filter, tree, scalars, rowType),
       VeloxException);
@@ -1542,9 +1639,35 @@ TEST_F(SubfieldFilterAstTest, emptyMultiRangeThrows) {
   children.push_back(std::move(filter));
   children.push_back(std::make_unique<common::IsNull>());
   common::MultiRange nested(std::move(children), /*nullAllowed=*/true);
+  EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, nested));
   EXPECT_THROW(
       createAstFromSubfieldFilter(subfield, nested, tree, scalars, rowType),
       VeloxException);
+}
+
+// The GPU scan check and the conversion agree on what converts.
+TEST_F(SubfieldFilterAstTest, unsupportedFilterThrows) {
+  auto rowType = ROW({{"c0", BIGINT()}, {"s", ROW("a", BIGINT())}});
+  cudf::ast::tree tree;
+  std::vector<std::unique_ptr<cudf::scalar>> scalars;
+  {
+    // The cuDF AST has no negated list of values.
+    auto filter = common::createNegatedBigintValues({1, 3}, false);
+    common::Subfield subfield("c0");
+    EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, *filter));
+    VELOX_ASSERT_THROW(
+        createAstFromSubfieldFilter(subfield, *filter, tree, scalars, rowType),
+        "Subfield filter not yet supported for cuDF AST conversion");
+  }
+  {
+    // The conversion reads top-level columns only.
+    common::BigintRange filter(1, 1, false);
+    common::Subfield subfield("s.a");
+    EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, filter));
+    VELOX_ASSERT_THROW(
+        createAstFromSubfieldFilter(subfield, filter, tree, scalars, rowType),
+        "Subfield filter not yet supported for cuDF AST conversion");
+  }
 }
 
 // --- kNegatedBigintRange tests ---
@@ -1659,6 +1782,191 @@ TEST_F(SubfieldFilterAstTest, negatedBigintRangeWithNulls) {
   auto vec = makeRowVector({columnName}, {values});
 
   testFilterExecution(rowType, columnName, *filter, vec, expr);
+}
+
+// Builds 'c0 <> excluded' with the ranges reversed and nested with IsNull: only
+// the outer null policy is authoritative, regardless of children or order.
+std::unique_ptr<common::Filter> timestampNotEqual(
+    Timestamp excluded,
+    bool nullAllowed) {
+  std::vector<std::unique_ptr<common::Filter>> ranges;
+  ranges.push_back(common::Filter::greaterThan(excluded, !nullAllowed));
+  ranges.push_back(common::Filter::lessThan(excluded, !nullAllowed));
+  std::vector<std::unique_ptr<common::Filter>> outer;
+  outer.push_back(
+      std::make_unique<common::MultiRange>(std::move(ranges), !nullAllowed));
+  outer.push_back(std::make_unique<common::IsNull>());
+  return std::make_unique<common::MultiRange>(std::move(outer), nullAllowed);
+}
+
+TEST_F(SubfieldFilterAstTest, timestampNotEqualOfTick) {
+  for (const bool nullAllowed : {false, true}) {
+    for (const auto unit :
+         {cudf::type_id::TIMESTAMP_MILLISECONDS,
+          cudf::type_id::TIMESTAMP_NANOSECONDS}) {
+      for (const auto excluded : {Timestamp(1, 0), Timestamp(-1, 0)}) {
+        assertTimestampFilterShape(
+            *timestampNotEqual(excluded, nullAllowed),
+            unit,
+            cudf::ast::ast_operator::NOT_EQUAL,
+            1);
+      }
+    }
+    assertTimestampFilterShape(
+        *timestampNotEqual(Timestamp(-1, 1), nullAllowed),
+        cudf::type_id::TIMESTAMP_NANOSECONDS,
+        cudf::ast::ast_operator::NOT_EQUAL,
+        1);
+  }
+}
+
+// No column value equals a timestamp between ticks or beyond the unit's range,
+// so only nulls fail.
+TEST_F(SubfieldFilterAstTest, timestampNotEqualOfUnrepresentable) {
+  for (const auto& [excluded, unit] :
+       {std::pair{Timestamp(-1, 1), cudf::type_id::TIMESTAMP_MILLISECONDS},
+        std::pair{
+            Timestamp(Timestamp::kMinSeconds, 1),
+            cudf::type_id::TIMESTAMP_NANOSECONDS},
+        std::pair{
+            Timestamp(Timestamp::kMaxSeconds, Timestamp::kMaxNanos - 1),
+            cudf::type_id::TIMESTAMP_NANOSECONDS}}) {
+    for (const bool nullAllowed : {false, true}) {
+      assertTimestampFilterShape(
+          *timestampNotEqual(excluded, nullAllowed),
+          unit,
+          cudf::ast::ast_operator::NOT,
+          0);
+    }
+  }
+}
+
+// These multi-ranges are not <> predicates: a single range at Velox's
+// endpoints, a hole wider than one value, and a bounded outside range.
+TEST_F(SubfieldFilterAstTest, timestampMultiRangeNotRewritten) {
+  for (const auto unit :
+       {cudf::type_id::TIMESTAMP_MILLISECONDS,
+        cudf::type_id::TIMESTAMP_NANOSECONDS}) {
+    for (const bool nullAllowed : {false, true}) {
+      std::vector<std::unique_ptr<common::Filter>> lower;
+      lower.push_back(common::Filter::greaterThan(Timestamp::min()));
+      assertTimestampFilterShape(
+          common::MultiRange(std::move(lower), nullAllowed),
+          unit,
+          cudf::ast::ast_operator::EQUAL,
+          0);
+      std::vector<std::unique_ptr<common::Filter>> upper;
+      upper.push_back(common::Filter::lessThan(Timestamp::max()));
+      assertTimestampFilterShape(
+          common::MultiRange(std::move(upper), nullAllowed),
+          unit,
+          cudf::ast::ast_operator::EQUAL,
+          0);
+      std::vector<std::unique_ptr<common::Filter>> notBetween;
+      notBetween.push_back(common::Filter::lessThan(Timestamp(-1, 0)));
+      notBetween.push_back(common::Filter::greaterThan(Timestamp(0, 0)));
+      assertTimestampFilterShape(
+          common::MultiRange(std::move(notBetween), nullAllowed),
+          unit,
+          cudf::ast::ast_operator::NULL_LOGICAL_OR,
+          std::nullopt);
+      std::vector<std::unique_ptr<common::Filter>> bounded;
+      bounded.push_back(
+          common::Filter::between(
+              Timestamp(-2, 0), Timestamp(-1, 999'999'999)));
+      bounded.push_back(common::Filter::greaterThan(Timestamp(0, 0)));
+      assertTimestampFilterShape(
+          common::MultiRange(std::move(bounded), nullAllowed),
+          unit,
+          cudf::ast::ast_operator::NULL_LOGICAL_OR,
+          std::nullopt);
+    }
+  }
+}
+
+// The bounds become literals of the column's timestamp unit, rounded inward to
+// whole ticks so that the +/-1ns encoding of exclusive bounds stays exact.
+// Bounds beyond the unit's range must not throw.
+TEST_F(SubfieldFilterAstTest, timestampRange) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+
+  const auto rowType = ROW({"c0"}, {TIMESTAMP()});
+  const common::Subfield subfield("c0");
+  const Timestamp bound(-1, 0);
+  const Timestamp maxSeconds(Timestamp::kMaxSeconds, 0);
+  const Timestamp minSeconds(Timestamp::kMinSeconds, 0);
+
+  for (const auto& [unit, nanosPerTick] :
+       {std::pair{cudf::type_id::TIMESTAMP_SECONDS, 1'000'000'000},
+        std::pair{cudf::type_id::TIMESTAMP_MILLISECONDS, 1'000'000},
+        std::pair{cudf::type_id::TIMESTAMP_MICROSECONDS, 1'000},
+        std::pair{cudf::type_id::TIMESTAMP_NANOSECONDS, 1}}) {
+    SCOPED_TRACE(static_cast<int32_t>(unit));
+    // The column is built in, and holds whole ticks of, 'unit'.
+    config.timestampUnit = unit;
+    const auto ticksFromBound = [&](int64_t ticks) {
+      return Timestamp::fromNanos(bound.toNanos() + ticks * nanosPerTick);
+    };
+    const auto vector = makeRowVector(
+        {"c0"},
+        {makeNullableFlatVector<Timestamp>(
+            {ticksFromBound(-2),
+             ticksFromBound(-1),
+             bound,
+             std::nullopt,
+             ticksFromBound(1),
+             ticksFromBound(2)})});
+
+    std::vector<std::unique_ptr<common::Filter>> filters;
+    filters.push_back(common::Filter::greaterThan(bound));
+    filters.push_back(common::Filter::greaterThanOrEqual(bound));
+    filters.push_back(common::Filter::lessThan(bound, /*nullAllowed=*/true));
+    filters.push_back(common::Filter::lessThanOrEqual(bound));
+    filters.push_back(
+        common::Filter::between(ticksFromBound(-1), ticksFromBound(1)));
+    filters.push_back(common::Filter::equal(bound));
+    // Between ticks for coarser units; representable for nanoseconds.
+    filters.push_back(common::Filter::equal(Timestamp(bound.getSeconds(), 1)));
+    filters.push_back(
+        common::Filter::greaterThan(Timestamp(bound.getSeconds(), 1)));
+    filters.push_back(
+        common::Filter::lessThan(Timestamp(bound.getSeconds(), 1)));
+    // Bounds beyond the range of some units.
+    filters.push_back(common::Filter::between(minSeconds, maxSeconds));
+    filters.push_back(
+        common::Filter::greaterThan(maxSeconds, /*nullAllowed=*/true));
+    filters.push_back(common::Filter::lessThanOrEqual(minSeconds));
+    filters.push_back(common::Filter::between(minSeconds, bound));
+    std::vector<std::unique_ptr<common::Filter>> notEqual;
+    notEqual.push_back(common::Filter::lessThan(bound));
+    notEqual.push_back(common::Filter::greaterThan(bound));
+    filters.push_back(
+        std::make_unique<common::MultiRange>(std::move(notEqual), true));
+
+    for (const auto& filter : filters) {
+      SCOPED_TRACE(filter->toString());
+      cudf::ast::tree tree;
+      std::vector<std::unique_ptr<cudf::scalar>> scalars;
+      const auto& expr = createAstFromSubfieldFilter(
+          subfield, *filter, tree, scalars, rowType, {.timestampType = unit});
+      for (const auto& scalar : scalars) {
+        EXPECT_EQ(scalar->type().id(), unit);
+      }
+      testFilterExecution(rowType, "c0", *filter, vector, expr);
+    }
+  }
+
+  // Without the reader's timestamp type there is no unit for the bounds.
+  cudf::ast::tree tree;
+  std::vector<std::unique_ptr<cudf::scalar>> scalars;
+  VELOX_ASSERT_THROW(
+      createAstFromSubfieldFilter(
+          subfield, *common::Filter::equal(bound), tree, scalars, rowType),
+      "TimestampRange filter needs the column's timestamp type");
 }
 
 } // namespace

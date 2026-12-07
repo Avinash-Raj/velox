@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/exec/HashAggregationStatNames.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -51,17 +52,20 @@ TEST_F(CountAggregationTest, count) {
   AggregationTester(*this)
       .inputs(vectors)
       .aggregates({"count()"})
+      .withCompanion()
       .assertResults("SELECT count(1) FROM tmp");
 
   AggregationTester(*this)
       .inputs(vectors)
       .aggregates({"count(1)"})
+      .withCompanion()
       .assertResults("SELECT count(1) FROM tmp");
 
   // count over column with nulls; only non-null rows should be counted
   AggregationTester(*this)
       .inputs(vectors)
       .aggregates({"count(c1)"})
+      .withCompanion()
       .assertResults("SELECT count(c1) FROM tmp");
 
   // count over zero rows; the result should be 0, not null
@@ -183,13 +187,16 @@ TEST_F(CountAggregationTest, mask) {
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
           .maxDrivers(1)
-          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, "1")
-          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, "0")
+          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
           .assertResults(
               "SELECT k, count(c) FILTER (where m) FROM tmp GROUP BY k");
-  auto taskStats = toPlanStats(task->taskStats());
-  auto partialStats = taskStats.at(partialNodeId).customStats;
-  EXPECT_LT(0, partialStats.at("abandonedPartialAggregationRows").sum);
+  EXPECT_LT(
+      0,
+      exec::PlanNodeStats::extract(task->taskStats(), partialNodeId)
+          .customSum(
+              exec::HashAggregationStatNames::
+                  kAbandonedPartialAggregationRows));
 }
 
 TEST_F(CountAggregationTest, distinct) {
@@ -460,20 +467,21 @@ TEST_F(CountAggregationTest, toIntermediate) {
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
           .maxDrivers(1)
-          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, "1")
-          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, "0")
+          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
           .assertResults(
               "SELECT k, count(v), count(1) FILTER (WHERE m), count(c) "
               "FROM tmp GROUP BY k");
 
-  const auto stats = toPlanStats(task->taskStats());
+  const auto stats =
+      exec::PlanNodeStats::extract(task->taskStats(), partialNodeId);
   EXPECT_LT(
       0,
-      stats.at(partialNodeId)
-          .customStats.at("abandonedPartialAggregationRows")
-          .sum);
+      stats.customSum(
+          exec::HashAggregationStatNames::kAbandonedPartialAggregationRows));
   EXPECT_GT(
-      stats.at(partialNodeId).customStats.at("toIntermediateFastPathCalls").sum,
+      stats.customSum(
+          exec::HashAggregationStatNames::kToIntermediateFastPathCalls),
       0);
 }
 

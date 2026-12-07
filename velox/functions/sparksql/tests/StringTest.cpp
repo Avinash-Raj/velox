@@ -26,6 +26,46 @@ namespace {
 
 class StringTest : public SparkFunctionBaseTest {
  protected:
+  // Spark's lpad and rpad add no padding for an empty pad string, and return
+  // an empty string for a negative size whatever the pad.
+  void testPadWithoutPadding(const std::string& name) {
+    const auto pad = [&](const std::optional<std::string>& string,
+                         const std::optional<int32_t>& size,
+                         const std::optional<std::string>& padString) {
+      return evaluateOnce<std::string>(
+          name + "(c0, c1, c2)", string, size, padString);
+    };
+    const auto padWithSpaces = [&](const std::optional<std::string>& string,
+                                   const std::optional<int32_t>& size) {
+      return evaluateOnce<std::string>(name + "(c0, c1)", string, size);
+    };
+
+    EXPECT_EQ("abc", pad("abc", 5, ""));
+    EXPECT_EQ("ab", pad("abc", 2, ""));
+    EXPECT_EQ("", pad("abc", 0, ""));
+    EXPECT_EQ("", pad("", 3, ""));
+    EXPECT_EQ("\u00E9", pad("\u00E9", 3, ""));
+    EXPECT_EQ("h\u00E9", pad("h\u00E9llo", 2, ""));
+    // No padding is added, so a size above the 1MB limit is not an error.
+    EXPECT_EQ("abc", pad("abc", 2 * 1024 * 1024, ""));
+
+    // An invalid byte counts as one character, as in Spark.
+    EXPECT_EQ("", pad("\x80", 0, ""));
+    EXPECT_EQ("\x80", pad("\x80", 1, ""));
+    EXPECT_EQ("\x80", pad("\x80", 2, ""));
+    EXPECT_EQ("\x80", pad("\x80\x80", 1, ""));
+    EXPECT_EQ("a\x80", pad("a\x80z", 2, ""));
+    // A lead byte takes the bytes after it, even when they are not
+    // continuation bytes. A character cut off by the end of the string keeps
+    // the bytes it has.
+    EXPECT_EQ("\xE4yz", pad("\xE4yz", 1, ""));
+    EXPECT_EQ("\xE4\xBD", pad("\xE4\xBD", 1, ""));
+
+    EXPECT_EQ("", pad("abc", -1, ""));
+    EXPECT_EQ("", pad("abc", -1, "x"));
+    EXPECT_EQ("", padWithSpaces("abc", -1));
+  }
+
   // This is a five codepoint sequence that renders as a single emoji.
   static constexpr char kWomanFacepalmingLightSkinTone[] =
       "\xF0\x9F\xA4\xA6\xF0\x9F\x8F\xBB\xE2\x80\x8D\xE2\x99\x80\xEF\xB8\x8F";
@@ -175,6 +215,20 @@ TEST_F(StringTest, conv) {
   EXPECT_EQ(conv("-15", 10, 16), "FFFFFFFFFFFFFFF1");
   EXPECT_EQ(conv("9223372036854775807", 36, 16), "FFFFFFFFFFFFFFFF");
 
+  // Powers of the target base and values just above them.
+  EXPECT_EQ(conv("3E8", 16, 10), "1000");
+  EXPECT_EQ(conv("1000", 10, 10), "1000");
+  EXPECT_EQ(conv("1000000", 10, 10), "1000000");
+  EXPECT_EQ(conv("1000000000", 10, 10), "1000000000");
+  EXPECT_EQ(conv("1000000000000", 10, 10), "1000000000000");
+  EXPECT_EQ(conv("1000000000000000", 10, 10), "1000000000000000");
+  EXPECT_EQ(conv("DE0B6B3A7640000", 16, 10), "1000000000000000000");
+  EXPECT_EQ(conv("1000000000000002112", 10, 10), "1000000000000002112");
+  EXPECT_EQ(conv("1000000000000002113", 10, 10), "1000000000000002113");
+  EXPECT_EQ(conv("1000", 10, -10), "1000");
+  EXPECT_EQ(conv("-1000", 10, -10), "-1000");
+  EXPECT_EQ(conv("4913", 10, 17), "1000");
+
   // Leading and trailing spaces.
   EXPECT_EQ(conv("15 ", 10, 16), "F");
   EXPECT_EQ(conv(" 15 ", 10, 16), "F");
@@ -200,6 +254,63 @@ TEST_F(StringTest, conv) {
   EXPECT_EQ(conv(" ", 10, 16), std::nullopt);
   EXPECT_EQ(conv("", std::nullopt, 16), std::nullopt);
   EXPECT_EQ(conv("", 10, std::nullopt), std::nullopt);
+}
+
+TEST_F(StringTest, convPowersOfBase) {
+  // Reference conversion of a non-negative value, in upper case like Spark.
+  const auto toDigits = [](uint64_t value, int32_t base) {
+    std::string digits;
+    do {
+      const auto digit = static_cast<int32_t>(value % base);
+      digits.insert(
+          digits.begin(),
+          static_cast<char>(digit < 10 ? '0' + digit : 'A' + digit - 10));
+      value /= base;
+    } while (value != 0);
+    return digits;
+  };
+
+  const auto testConv = [&](const std::vector<std::string>& inputs,
+                            int32_t toBase,
+                            const std::vector<std::string>& expected) {
+    const auto size = static_cast<vector_size_t>(inputs.size());
+    const auto result = evaluate(
+        "conv(c0, c1, c2)",
+        makeRowVector({
+            makeFlatVector<std::string>(inputs),
+            makeConstant<int32_t>(10, size),
+            makeConstant<int32_t>(toBase, size),
+        }));
+    velox::test::assertEqualVectors(
+        makeFlatVector<std::string>(expected), result);
+  };
+
+  for (int32_t base = 2; base <= 36; ++base) {
+    SCOPED_TRACE("base " + std::to_string(base));
+    std::vector<std::string> inputs;
+    std::vector<std::string> expected;
+    std::vector<std::string> signedInputs;
+    std::vector<std::string> signedExpected;
+    // Every power of 'base' that fits in 64 bits, and its neighbors.
+    for (uint64_t power = base;; power *= base) {
+      for (const uint64_t value : {power - 1, power, power + 1}) {
+        inputs.push_back(std::to_string(value));
+        expected.push_back(toDigits(value, base));
+        if (value <=
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          signedInputs.push_back(std::to_string(value));
+          signedExpected.push_back(toDigits(value, base));
+          signedInputs.push_back("-" + std::to_string(value));
+          signedExpected.push_back("-" + toDigits(value, base));
+        }
+      }
+      if (power > std::numeric_limits<uint64_t>::max() / base) {
+        break;
+      }
+    }
+    testConv(inputs, base, expected);
+    testConv(signedInputs, -base, signedExpected);
+  }
 }
 
 TEST_F(StringTest, levenshtein) {
@@ -815,6 +926,16 @@ TEST_F(StringTest, lpad) {
   EXPECT_EQ("x" + invalidString, lpadWithPadString(invalidString, 8, "x"));
   EXPECT_EQ(
       invalidPadString + "abc", lpadWithPadString("abc", 6, invalidPadString));
+  // An invalid byte counts as one character, as in Spark.
+  EXPECT_EQ("xx\x80", lpadWithPadString("\x80", 3, "x"));
+  EXPECT_EQ("a\x80", lpadWithPadString("a\x80z", 2, "x"));
+  EXPECT_EQ("xx\xE4yz", lpadWithPadString("\xE4yz", 3, "x"));
+  EXPECT_EQ("\x80\x80xyz", lpadWithPadString("xyz", 5, "\x80"));
+
+  VELOX_ASSERT_USER_THROW(
+      lpadWithPadString("abc", 1024 * 1024 + 1, "x"), "pad size is too large");
+
+  testPadWithoutPadding("lpad");
 }
 
 TEST_F(StringTest, ltrim) {
@@ -1019,6 +1140,16 @@ TEST_F(StringTest, rpad) {
   EXPECT_EQ(invalidString + "x", rpadWithPadString(invalidString, 8, "x"));
   EXPECT_EQ(
       "abc" + invalidPadString, rpadWithPadString("abc", 6, invalidPadString));
+  // An invalid byte counts as one character, as in Spark.
+  EXPECT_EQ("\x80xx", rpadWithPadString("\x80", 3, "x"));
+  EXPECT_EQ("a\x80", rpadWithPadString("a\x80z", 2, "x"));
+  EXPECT_EQ("\xE4yzxx", rpadWithPadString("\xE4yz", 3, "x"));
+  EXPECT_EQ("xyz\x80\x80", rpadWithPadString("xyz", 5, "\x80"));
+
+  VELOX_ASSERT_USER_THROW(
+      rpadWithPadString("abc", 1024 * 1024 + 1, "x"), "pad size is too large");
+
+  testPadWithoutPadding("rpad");
 }
 
 TEST_F(StringTest, rtrim) {
@@ -1294,6 +1425,8 @@ TEST_F(StringTest, substringIndex) {
   EXPECT_EQ(substringIndex("", ".", 1), "");
   // Empty string delim.
   EXPECT_EQ(substringIndex("www.apache.org", "", 1), "");
+  EXPECT_EQ(substringIndex("www.apache.org", "", -1), "");
+  EXPECT_EQ(substringIndex("www.apache.org", "", -100), "");
   // Delim does not exist in str.
   EXPECT_EQ(substringIndex("www.apache.org", "#", 2), "www.apache.org");
   EXPECT_EQ(substringIndex("www.apache.org", "WW", 1), "www.apache.org");

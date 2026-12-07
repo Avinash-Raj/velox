@@ -417,6 +417,23 @@ TEST_F(ExprCompilerTest, exprDeduplication) {
       "Non-deterministic expressions should NOT be deduplicated when config is false");
 }
 
+// An expression that shares subexpressions compiles each of them once, and the
+// compiled expression shares them too.
+TEST_F(ExprCompilerTest, sharedSubexpressions) {
+  // Each level refers to the level below three times: 30 levels make about 60
+  // nodes, but 3^30 paths from the top.
+  core::TypedExprPtr expr = makeField(ROW("c0", BIGINT()))("c0");
+  for (auto i = 0; i < 30; ++i) {
+    expr = call("plus", {call("plus", {expr, expr}), expr});
+  }
+
+  const auto exprSet = compile(expr);
+  ASSERT_EQ(exprSet->size(), 1);
+  const auto& compiled = exprSet->expr(0);
+  EXPECT_EQ(
+      compiled->inputs()[0]->inputs()[1].get(), compiled->inputs()[1].get());
+}
+
 TEST_F(ExprCompilerTest, simpleFunctionMemoryPool) {
   // Test that MemoryPool is correctly passed through ExprCompiler to
   // SimpleFunctions that have initialize() with memoryPool parameter.
@@ -533,7 +550,7 @@ TEST_F(ExprCompilerTest, listenerFactory) {
   ASSERT_EQ(factory->trackedNames.size(), 1);
   EXPECT_EQ(factory->trackedNames[0], "plus");
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -566,7 +583,7 @@ TEST_F(ExprCompilerTest, listenerPrePostCallbacks) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -590,7 +607,7 @@ TEST_F(ExprCompilerTest, listenerSelectiveHooking) {
       call("plus", {call("multiply", {field("a"), bigint(2)}), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -631,7 +648,7 @@ TEST_F(ExprCompilerTest, listenerPreThrows) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -703,7 +720,7 @@ TEST_F(ExprCompilerTest, listenerPostThrowsIsSwallowed) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -763,7 +780,7 @@ TEST_F(ExprCompilerTest, listenerPostReceivesApplyError) {
   auto expression = call("divide", {field("a"), bigint(0)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -785,7 +802,7 @@ TEST_F(ExprCompilerTest, multipleListenerFactories) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);

@@ -92,6 +92,23 @@ class BaseVector {
     return encoding() == VectorEncoding::Simple::LAZY;
   }
 
+  /// Whether this vector can hold a lazy vector, itself or underneath: a lazy
+  /// vector, a dictionary, sequence or constant wrapper, or a row, whose
+  /// children may be lazy. False means it holds none; true means
+  /// isLazyNotLoaded() has to look.
+  bool mayContainLazy() const {
+    switch (encoding()) {
+      case VectorEncoding::Simple::LAZY:
+      case VectorEncoding::Simple::DICTIONARY:
+      case VectorEncoding::Simple::SEQUENCE:
+      case VectorEncoding::Simple::CONSTANT:
+      case VectorEncoding::Simple::ROW:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   /// Returns false if vector has no nulls. Return true if vector may have
   /// nulls.
   virtual bool mayHaveNulls() const {
@@ -510,11 +527,13 @@ class BaseVector {
       const SelectivityVector& rows,
       const vector_size_t* toSourceRow);
 
-  /// Utility for making a deep copy of a whole vector.
-  static VectorPtr copy(
+  /// Makes a deep copy of a whole vector, a flat vector of its type, as a
+  /// 'T', e.g. copy<RowVector>(row).
+  template <typename T = BaseVector>
+  static std::shared_ptr<T> copy(
       const BaseVector& vector,
       velox::memory::MemoryPool* pool = nullptr) {
-    auto result = BaseVector::create(
+    auto result = BaseVector::create<T>(
         vector.type(), vector.size(), pool ? pool : vector.pool());
     result->copy(&vector, 0, 0, vector.size());
     return result;
@@ -563,6 +582,9 @@ class BaseVector {
 
   /// Transposes two sets of dictionary indices into one level of indirection.
   /// Sets result[i] = base[indices[i]] for i = 0 ... i < size.
+  ///
+  /// Alignment: all pointers must be 4-byte aligned.
+  /// Padding: not required.
   static void transposeIndices(
       const vector_size_t* base,
       vector_size_t size,
@@ -574,6 +596,10 @@ class BaseVector {
   /// indices[i] is not null in 'baseNulls'. If indices[i] is null in
   /// 'baseNulls' or i is null in 'wrapNulls', then 'resultNulls' is null at i.
   /// 'wrapNulls' may be nullptr, meaning that no new nulls are added.
+  ///
+  /// Alignment: the indices must be 4-byte aligned and the nulls 8-byte
+  /// aligned.
+  /// Padding: not required.
   static void transposeIndicesWithNulls(
       const vector_size_t* baseIndices,
       const uint64_t* baseNulls,
@@ -582,21 +608,6 @@ class BaseVector {
       const uint64_t* wrapNulls,
       vector_size_t* resultIndices,
       uint64_t* resultNulls);
-
-  /// Flattens 'dictionaryValues', which is a dictionary and replaces
-  /// it with its base. 'size' is the number of valid elements in
-  /// 'indices' and 'nulls'. Null positions may have an invalid
-  /// index. Rewrites 'indices' from being indices into
-  /// 'dictionaryValues' to being indices into the latter's
-  /// base. Rewrites 'nulls' to be nulls from 'dictionaryValues' and
-  /// its base vector. This is used when a dictionary vector loads a
-  /// lazy values vector and finds out that the loaded is itself a
-  /// dictionary.
-  static void transposeDictionaryValues(
-      vector_size_t wrapSize,
-      BufferPtr& wrapNulls,
-      BufferPtr& wrapIndices,
-      std::shared_ptr<BaseVector>& dictionaryValues);
 
   // Returns a vector of the type of 'source' where 'indices' contains
   // an index into 'source' for each element of 'source'. The
@@ -1125,9 +1136,16 @@ inline uint64_t BaseVector::byteSize<UnknownValue>(vector_size_t) {
   return 0;
 }
 
+namespace detail {
+bool isLazyNotLoadedImpl(const BaseVector& vector);
+} // namespace detail
+
 /// Returns true if vector is a Lazy vector, possibly wrapped, that hasn't
-/// been loaded yet.
-bool isLazyNotLoaded(const BaseVector& vector);
+/// been loaded yet. Inline, so that vectors that cannot hold a lazy vector
+/// answer without a call.
+inline bool isLazyNotLoaded(const BaseVector& vector) {
+  return vector.mayContainLazy() && detail::isLazyNotLoadedImpl(vector);
+}
 
 /// Allocates a buffer to fit at least 'size' indices and initializes them to
 /// zero.

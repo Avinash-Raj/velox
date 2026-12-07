@@ -187,6 +187,11 @@ class FileColumnHandle : public ColumnHandle {
     /// Row numbers are unique within a single file only.
     kRowIndex,
     kRowId,
+    /// A ROW<offset BIGINT, length INTEGER>, constant within one reader batch:
+    /// the file rows [offset, offset + length) the batch scanned, including
+    /// rows that filters removed. Each row of the batch comes from a file row
+    /// in that range.
+    kReadRange,
   };
 
   const std::string& name() const override {
@@ -257,6 +262,10 @@ class FileColumnHandle : public ColumnHandle {
   }
 
   folly::dynamic serialize() const override = 0;
+
+  /// Throws if 'other', a handle for the same table column, has a different
+  /// column type or data type.
+  void checkConsistentWith(const FileColumnHandle& other) const;
 
   static std::string columnTypeName(ColumnType columnType);
 

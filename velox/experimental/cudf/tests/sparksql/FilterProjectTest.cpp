@@ -176,7 +176,9 @@ TEST_F(CudfFilterProjectTest, isNull) {
         evaluator = std::make_shared<ASTExpression>(
             expression, data->rowType(), pool_.get(), queryCtx_->queryConfig());
       } else {
-        ASSERT_TRUE(FunctionExpression::canEvaluate(expression));
+        ASSERT_TRUE(
+            FunctionExpression::canEvaluate(
+                expression, queryCtx_->queryConfig()));
         evaluator = FunctionExpression::create(
             expression, data->rowType(), pool_.get(), queryCtx_->queryConfig());
       }
@@ -212,51 +214,94 @@ TEST_F(CudfFilterProjectTest, castFromVarcharStaysOnCpu) {
   }
 }
 
-TEST_F(CudfFilterProjectTest, hashWithSeed) {
-  auto input = makeFlatVector<int64_t>({INT64_MAX, INT64_MIN});
-  auto data = makeRowVector({input});
-  auto hashPlan = PlanBuilder()
-                      .setParseOptions(options_)
-                      .values({data})
-                      .project({"hash_with_seed(42, c0) AS c1"})
-                      .planNode();
-  auto hashResults = AssertQueryBuilder(hashPlan).copyResults(pool());
-
-  auto expected = makeRowVector({
-      makeFlatVector<int32_t>({
-          -1604625029,
-          -853646085,
-      }),
-  });
-  facebook::velox::test::assertEqualVectors(expected, hashResults);
+// A TIMESTAMP cast to VARCHAR prints Presto's text, so it stays on the CPU in
+// a Spark session; a DATE prints the same in both dialects and runs on the GPU.
+TEST_F(CudfFilterProjectTest, castTimestampToVarcharStaysOnCpu) {
+  const auto rowType = ROW({{"ts", TIMESTAMP()}, {"d", DATE()}});
+  EXPECT_FALSE(
+      cudf_velox::canExprRunOnGpu(
+          makeTypedExpr("cast(ts as varchar)", rowType),
+          execCtx_.queryCtx(),
+          execCtx_.pool()));
+  EXPECT_TRUE(
+      cudf_velox::canExprRunOnGpu(
+          makeTypedExpr("cast(d as varchar)", rowType),
+          execCtx_.queryCtx(),
+          execCtx_.pool()));
 }
 
-// TODO: Re-enable after https://github.com/rapidsai/cudf/issues/21720.
-// cuDF's murmurhash3_x86_32 combines columns via hash_combine(h(col0, seed),
-// h(col1, seed)), while Spark instead hashes columns iteratively:
-// h(col1, h(col0, seed)).
-// These produce different results for multi-column inputs. The cudf hashing
-// API only accepts a scalar uint32_t seed (no per-row seed column), so
-// Spark's iterative semantics cannot be replicated without a custom CUDA
-// kernel. Single-column hash_with_seed works correctly since there is no
-// combining step.
-TEST_F(CudfFilterProjectTest, DISABLED_hashWithSeedMultiColumns) {
-  auto input = makeFlatVector<int64_t>({INT64_MAX, INT64_MIN});
-  auto data = makeRowVector({input, input});
-  auto hashPlan = PlanBuilder()
-                      .setParseOptions(options_)
-                      .values({data})
-                      .project({"hash_with_seed(42, c0, c1) AS c2"})
-                      .planNode();
-  auto hashResults = AssertQueryBuilder(hashPlan).copyResults(pool());
+// The GPU prints a DATE as Spark's CPU cast does: the year padded to four
+// digits and led by a minus sign when negative.
+TEST_F(CudfFilterProjectTest, castDateToVarcharMatchesCpu) {
+  // 1970-01-01, 1969-12-31, 2026-01-02, 0000-01-01, -0001-01-01 and
+  // 10000-01-01.
+  const auto input = makeRowVector({makeNullableFlatVector<int32_t>(
+      {0,
+       -1,
+       DATE()->toDays("2026-01-02"),
+       std::nullopt,
+       -719'528,
+       -719'893,
+       2'932'897},
+      DATE())});
+  for (const auto* expr : {"cast(c0 as varchar)", "try_cast(c0 as varchar)"}) {
+    SCOPED_TRACE(expr);
+    assertExpressionMatchesCpu(expr, input, input->rowType());
+  }
+}
 
-  auto expected = makeRowVector({
-      makeFlatVector<int32_t>({
-          -572895191,
-          724095561,
-      }),
+TEST_F(CudfFilterProjectTest, hashWithSeed) {
+  auto bigintData = makeRowVector({makeNullableFlatVector<int64_t>(
+      {0, -1, INT64_MIN, INT64_MAX, std::nullopt})});
+  assertExpressionMatchesCpu(
+      "hash_with_seed(42, c0)", bigintData, bigintData->rowType());
+
+  // cuDF's Spark hash requires microsecond timestamps.
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto timestampData = makeRowVector({makeNullableFlatVector<Timestamp>(
+      {Timestamp(0, 0),
+       Timestamp(1, 1'000),
+       Timestamp(-1, 999'000),
+       Timestamp(1'700'000'000, 123'456'000),
+       std::nullopt})});
+  assertExpressionMatchesCpu(
+      "hash_with_seed(42, c0)", timestampData, timestampData->rowType());
+}
+
+TEST_F(CudfFilterProjectTest, hashWithSeedMultiColumns) {
+  // The last row is null in every column.
+  auto data = makeRowVector({
+      makeNullableFlatVector<int32_t>({1, std::nullopt, -7, 0, std::nullopt}),
+      makeNullableFlatVector<std::string>(
+          {"spark", "über", std::nullopt, "", std::nullopt}),
+      makeNullableFlatVector<int128_t>(
+          {0, -1, 123'456'789, std::nullopt, std::nullopt}, DECIMAL(38, 10)),
+      makeNullableFlatVector<int32_t>(
+          {0, std::nullopt, 18'000, -18'000, std::nullopt}, DATE()),
+      makeNullableArrayVector<int32_t>(
+          {{{1, 2, 3}},
+           std::vector<std::optional<int32_t>>{},
+           {{4, std::nullopt}},
+           {{5}},
+           std::nullopt}),
+      makeRowVector(
+          {makeNullableFlatVector<int32_t>({1, std::nullopt, 3, 4, 5}),
+           makeNullableFlatVector<std::string>(
+               {"a", "b", std::nullopt, "d", "e"})},
+          [](vector_size_t row) { return row == 4; }),
   });
-  facebook::velox::test::assertEqualVectors(expected, hashResults);
+  assertExpressionMatchesCpu(
+      "hash_with_seed(42, c0, c1, c2, c3, c4, c5)", data, data->rowType());
+  // The GPU evaluator drops a NULL constant argument, which Spark skips.
+  assertExpressionMatchesCpu(
+      "hash_with_seed(42, c0, cast(null as varchar), c1)",
+      data,
+      data->rowType());
 }
 
 TEST_F(CudfFilterProjectTest, dateAdd) {
