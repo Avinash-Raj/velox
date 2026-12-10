@@ -124,7 +124,7 @@ struct CudfFunctionSpec {
   std::vector<exec::FunctionSignaturePtr> signatures;
   // If set, this must return true before the factory is selected.
   CudfCanEvaluate canEvaluate;
-  // If unset, the kernel never fails the batch over a single row.
+  /// If unset, the kernel never fails the batch over a single row.
   CudfFailsOnInvalidRow failsOnInvalidRow;
 };
 
@@ -301,12 +301,12 @@ class ConditionalExpression : public CudfExpression {
 /// and SwitchExpr, evaluates some operands only on some rows.
 struct CudfSpecialFormSpec {
   CudfExpressionEvaluatorCreate create;
-  // If set, this must return true before 'create' is used.
+  /// If set, this must return true before 'create' is used.
   CudfExpressionEvaluatorCanEvaluate canEvaluate;
-  // Whether the operands can run in any order, as for AND and OR, so that
-  // each one can be narrowed to the rows the others leave undecided.
-  // Otherwise only the operands after the first, e.g. the branches of an IF,
-  // are narrowed.
+  /// Whether the operands can run in any order, as for AND and OR, so that
+  /// each one can be narrowed to the rows the others leave undecided.
+  /// Otherwise only the operands after the first, e.g. the branches of an IF,
+  /// are narrowed.
   bool operandsCommute{false};
 };
 

@@ -483,7 +483,7 @@ inline bool hasNonAstSubexprSpanningBothSides(
   }
 
   // Expression needs precomputation, which is impossible if it spans both
-  // sides
+  // sides.
   return spansBothSides;
 }
 

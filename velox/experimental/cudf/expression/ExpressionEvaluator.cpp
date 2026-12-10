@@ -3807,9 +3807,9 @@ std::unique_ptr<cudf::column> FunctionExpression::makeStructChildColumn(
 
 namespace {
 
-/// Returns true if a node in 'expr' calls a function whose registration
-/// declares that, for that call, its kernel fails the whole batch on one row's
-/// value; see CudfFailsOnInvalidRow.
+// Returns true if a node in 'expr' calls a function whose registration
+// declares that, for that call, its kernel fails the whole batch on one row's
+// value; see CudfFailsOnInvalidRow.
 bool hasFailFastSubexpr(const core::TypedExprPtr& expr) {
   if (expr->isCallKind() || expr->isCastKind()) {
     const auto& registry = getCudfFunctionRegistry();
@@ -3830,9 +3830,9 @@ bool hasFailFastSubexpr(const core::TypedExprPtr& expr) {
       expr->inputs().begin(), expr->inputs().end(), hasFailFastSubexpr);
 }
 
-/// The columns of \p inputRowSchema that \p operand reads if it can fail on a
-/// row, else none: an operand that cannot fail gives the same result on the
-/// rows its special form takes from it whether or not it sees the others.
+// The columns of 'inputRowSchema' that 'operand' reads if it can fail on a
+// row, else none: an operand that cannot fail gives the same result on the
+// rows its special form takes from it whether or not it sees the others.
 std::vector<cudf::size_type> columnsToMask(
     const core::TypedExprPtr& operand,
     const RowTypePtr& inputRowSchema) {
@@ -3849,8 +3849,8 @@ std::vector<cudf::size_type> columnsToMask(
   return columns;
 }
 
-/// A row mask and its count of unset bits. Shared, because the views over the
-/// inputs it masks can borrow it.
+// A row mask and its count of unset bits. Shared, because the views over the
+// inputs it masks can borrow it.
 struct RowMask {
   std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>> bits;
   cudf::size_type unsetCount{0};
@@ -3860,7 +3860,7 @@ struct RowMask {
   }
 };
 
-/// Rows where \p condition is anything but a valid \p value, nulls included.
+// Rows where 'condition' is anything but a valid 'value', nulls included.
 RowMask makeRowMaskExcept(
     const cudf::column_view& condition,
     bool value,
@@ -3899,7 +3899,7 @@ RowMask makeBranchRowMask(
   return makeRowMaskExcept(condition, /*value=*/true, stream);
 }
 
-/// Rows set in both \p left and \p right, each \p size bits long.
+// Rows set in both 'left' and 'right', each 'size' bits long.
 RowMask intersectRowMasks(
     const RowMask& left,
     const RowMask& right,
@@ -3915,22 +3915,15 @@ RowMask intersectRowMasks(
       unsetCount};
 }
 
-/// Views over the inputs with a row mask ANDed into the null masks of some
-/// columns and of their ROW fields, so a subtree sees the rows its special form
-/// discards as null. The masks travel with the views because the views only
-/// borrow them, and a subtree result can itself be a view (e.g. a bare field
-/// reference).
+// Inputs with a row mask ANDed into some null masks. Owns the masks, which
+// the views and any view-valued subtree result borrow.
 struct MaskedInputs {
   std::vector<cudf::column_view> views;
   std::vector<std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>>> masks;
 };
 
-/// Queues \p rowMask and the null mask of \p column, if it has a null, as a
-/// segment for segmented_bitmask_and, then does the same for each field of a
-/// ROW, which a field reference reads with the field's own null mask. Each
-/// field's segment holds \p rowMask and that field's null mask, not the parent
-/// struct's: cuDF already copies a struct's nulls into its fields when it
-/// builds a structs column.
+// Queues {rowMask, null mask} segments for 'column' and its ROW fields. A
+// field needs no parent mask: cuDF already ANDs struct nulls into fields.
 void appendNullMaskSegments(
     const cudf::column_view& column,
     const RowMask& rowMask,
@@ -3953,10 +3946,9 @@ void appendNullMaskSegments(
   }
 }
 
-/// Rebuilds \p column, and the fields of a ROW, over the masks
-/// appendNullMaskSegments queued for them, taken in the same order from
-/// \p combined starting at \p next. A column with no null takes \p rowMask
-/// itself.
+// Rebuilds 'column', and the fields of a ROW, over the masks
+// appendNullMaskSegments queued for them, taken in the same order from
+// 'combined' starting at 'next'. A column with no null takes 'rowMask' itself.
 cudf::column_view maskColumnRows(
     const cudf::column_view& column,
     const RowMask& rowMask,
@@ -3998,9 +3990,9 @@ cudf::column_view maskColumnRows(
       children);
 }
 
-/// \p inputs with \p rowMask ANDed into the null masks of the columns at
-/// \p columns. A column with no null takes \p rowMask as is, and the ones
-/// with nulls share one segmented_bitmask_and.
+// 'inputs' with 'rowMask' ANDed into the null masks of the columns at
+// 'columns'. A column with no null takes 'rowMask' as is, and the ones with
+// nulls share one segmented_bitmask_and.
 MaskedInputs maskInputRows(
     const std::vector<cudf::column_view>& inputs,
     const std::vector<cudf::size_type>& columns,
