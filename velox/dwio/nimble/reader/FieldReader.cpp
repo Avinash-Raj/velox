@@ -3349,7 +3349,7 @@ class SlidingWindowMapFieldReader final : public FieldReader {
           /* values */ std::move(child));
       dictionaryVector =
           output->as<velox::DictionaryVector<velox::ComplexType>>();
-      dictionaryVector->resize(rowCount);
+      dictionaryVector->resize(rowCount, /*setNotNull=*/false);
     }
 
     // Read the offsets which can be nullable
@@ -6777,11 +6777,12 @@ class HybridFlatMapFieldReaderFactory final : public FieldReaderFactory {
       auto hasValueStreams = std::move(parameters.hasValueStreams);
       if (!hasValueStreams) {
         // Standalone readers have a fixed decoder map, so infer stream
-        // presence from its offsets. Deserializer supplies the batch-aware
-        // callback because it reuses decoders across batches.
+        // presence from its non-null decoders. Deserializer supplies the
+        // batch-aware callback because it reuses decoders across batches.
         const bool valueStreamsPresent = visitPresenceStreamOffsets(
-            *group.valueType,
-            [&](offset_size offset) { return decoders.contains(offset); });
+            *group.valueType, [&decoders](offset_size offset) {
+              return hasDecoderStream(offset, decoders);
+            });
         hasValueStreams = [valueStreamsPresent]() {
           return valueStreamsPresent;
         };

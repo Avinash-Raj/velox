@@ -39,6 +39,16 @@ class FixedPointPlanNodesTest : public testing::Test,
   // way to express those.
   const RowTypePtr schema_{ROW("x", BIGINT())};
 
+  // Reads every column of 'type' from state entry 'entry', by name.
+  static PlanNodePtr readAll(
+      const std::string& id,
+      const std::string& entry,
+      const RowTypePtr& type,
+      bool delta) {
+    return std::make_shared<StateSourceNode>(
+        id, entry, type->names(), delta, type);
+  }
+
   StateDeclarationPtr declaration(const std::string& name = "n") const {
     return std::make_shared<VectorStateDeclaration>(
         name, schema_, /*initialPlan=*/nullptr, /*append=*/true);
@@ -47,8 +57,7 @@ class FixedPointPlanNodesTest : public testing::Test,
   PlanNodePtr stateSource(
       const std::string& id = "b",
       const std::string& entry = "n") const {
-    return std::make_shared<StateSourceNode>(
-        id, entry, schema_, /*delta=*/true);
+    return readAll(id, entry, schema_, /*delta=*/true);
   }
 
   PlanNodePtr exchange(const std::string& id, const RowTypePtr& type) const {
@@ -135,16 +144,15 @@ class FixedPointPlanNodesTest : public testing::Test,
 // inputs up front, so a malformed plan fails at construction rather than at
 // execution.
 TEST_F(FixedPointPlanNodesTest, validation) {
-  auto vecSchema = ROW("x", BIGINT());
-  auto htSchema = ROW({"k", "v"}, BIGINT());
+  auto vectorSchema = ROW("x", BIGINT());
+  auto hashTableSchema = ROW({"k", "v"}, BIGINT());
 
   // A single body that reads the output entry -- the minimal valid body, reused
   // as the valid baseline that each case mutates one field of.
-  auto body =
-      std::make_shared<StateSourceNode>("b", "n", vecSchema, /*delta=*/true);
+  auto body = readAll("b", "n", vectorSchema, /*delta=*/true);
   auto vectorN = [&] {
     return std::make_shared<VectorStateDeclaration>(
-        "n", vecSchema, /*initialPlan=*/nullptr, /*append=*/true);
+        "n", vectorSchema, /*initialPlan=*/nullptr, /*append=*/true);
   };
 
   // maxIterations must be positive.
@@ -162,25 +170,25 @@ TEST_F(FixedPointPlanNodesTest, validation) {
   // schema -- checked when the declaration is built.
   VELOX_ASSERT_USER_THROW(
       std::make_shared<HashTableStateDeclaration>(
-          "h", htSchema, std::vector<std::string>{}),
+          "h", hashTableSchema, std::vector<std::string>{}),
       "at least one key column");
   VELOX_ASSERT_USER_THROW(
       std::make_shared<HashTableStateDeclaration>(
-          "h", htSchema, std::vector<std::string>{"missing"}),
+          "h", hashTableSchema, std::vector<std::string>{"missing"}),
       "key column is not in the schema");
   VELOX_ASSERT_USER_THROW(
       std::make_shared<HashTableStateDeclaration>(
-          "h", htSchema, std::vector<std::string>{"k", "k"}),
+          "h", hashTableSchema, std::vector<std::string>{"k", "k"}),
       "key columns must be unique");
 
   // StateHashJoin needs a non-null probe source and at least one probe key.
   VELOX_ASSERT_USER_THROW(
       std::make_shared<StateHashJoinNode>(
-          "j", "h", std::vector<std::string>{"k"}, htSchema, nullptr),
+          "j", "h", std::vector<std::string>{"k"}, hashTableSchema, nullptr),
       "non-null probe source");
   VELOX_ASSERT_USER_THROW(
       std::make_shared<StateHashJoinNode>(
-          "j", "h", std::vector<std::string>{}, htSchema, body),
+          "j", "h", std::vector<std::string>{}, hashTableSchema, body),
       "at least one probe key");
 
   // State declaration names must be unique across all kinds.
@@ -189,7 +197,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
           "fp",
           std::vector<StateDeclarationPtr>{
               vectorN(),
-              std::make_shared<VectorStateDeclaration>("n", vecSchema)},
+              std::make_shared<VectorStateDeclaration>("n", vectorSchema)},
           std::vector<PlanNodePtr>{body},
           ConvergenceConfig{
               .maxIterations = 5, .errorWhenMaxIterationReached = false},
@@ -197,8 +205,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "duplicate state declaration name");
 
   // A StateSource must reference a declared vector entry.
-  auto typoBody =
-      std::make_shared<StateSourceNode>("b", "typo", vecSchema, /*delta=*/true);
+  auto typoBody = readAll("b", "typo", vectorSchema, /*delta=*/true);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -208,6 +215,33 @@ TEST_F(FixedPointPlanNodesTest, validation) {
               .maxIterations = 5, .errorWhenMaxIterationReached = false},
           "n"),
       "StateSource references no declared vector state entry");
+
+  // A StateSource names one existing state column, of the output column's
+  // type, per output column.
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<StateSourceNode>(
+          "b",
+          "n",
+          std::vector<std::string>{"x", "y"},
+          /*delta=*/true,
+          vectorSchema),
+      "StateSource must name one state column per output column: n");
+  const auto readingColumn = [&](std::string_view column, const TypePtr& type) {
+    return fixedPoint(
+        {std::make_shared<StateSourceNode>(
+            "b",
+            "n",
+            std::vector<std::string>{std::string(column)},
+            /*delta=*/true,
+            ROW("y", type))},
+        noConvergence());
+  };
+  VELOX_ASSERT_USER_THROW(
+      readingColumn("missing", BIGINT()),
+      "StateSource reads a column its state entry lacks: n.missing");
+  VELOX_ASSERT_USER_THROW(
+      readingColumn("x", VARCHAR()),
+      "StateSource output column type must match its state column: n.x");
 
   // errorWhenMaxIterationReached requires a convergence plan (a null plan never
   // converges, so it would always fail).
@@ -222,8 +256,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "errorWhenMaxIterationReached requires a convergence criterion");
 
   // A convergence plan must emit exactly one BOOLEAN column.
-  auto nonBoolConvergence =
-      std::make_shared<StateSourceNode>("c", "n", vecSchema, /*delta=*/false);
+  auto nonBoolConvergence = readAll("c", "n", vectorSchema, /*delta=*/false);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -234,8 +267,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "convergence plan output column must be BOOLEAN");
 
   auto twoColSchema = ROW({"a", "b"}, BOOLEAN());
-  auto twoColConvergence = std::make_shared<StateSourceNode>(
-      "c", "flags", twoColSchema, /*delta=*/false);
+  auto twoColConvergence = readAll("c", "flags", twoColSchema, /*delta=*/false);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -247,26 +279,50 @@ TEST_F(FixedPointPlanNodesTest, validation) {
           "n"),
       "exactly one output column");
 
-  // A StateHashJoin output arity must equal probe columns plus the hash table's
-  // payload columns.
-  auto badArityJoin = std::make_shared<StateHashJoinNode>(
-      "j",
-      "h",
-      std::vector<std::string>{"x"},
-      vecSchema,
-      std::make_shared<StateSourceNode>("b", "n", vecSchema, /*delta=*/true));
+  // A StateHashJoin outputs any of the probe input columns and the hash
+  // table's payload columns, by name, in any order, each with its source's
+  // type.
+  // A fixed point whose body joins the vector state 'probe' with the hash
+  // table 'h' on 'probeKey' and outputs 'joinOutput'.
+  auto makeFixedPoint = [&](const RowTypePtr& probeSchema,
+                            const std::string& probeKey,
+                            const RowTypePtr& joinOutput) {
+    auto join = std::make_shared<StateHashJoinNode>(
+        "j",
+        "h",
+        std::vector<std::string>{probeKey},
+        joinOutput,
+        readAll("s", "probe", probeSchema, /*delta=*/true));
+    return std::make_shared<FixedPointNode>(
+        "fp",
+        std::vector<StateDeclarationPtr>{
+            std::make_shared<VectorStateDeclaration>("probe", probeSchema),
+            std::make_shared<VectorStateDeclaration>("out", joinOutput),
+            std::make_shared<HashTableStateDeclaration>(
+                "h", hashTableSchema, std::vector<std::string>{"k"})},
+        std::vector<PlanNodePtr>{join},
+        ConvergenceConfig{
+            .maxIterations = 5, .errorWhenMaxIterationReached = false},
+        "out");
+  };
+  EXPECT_NO_THROW(makeFixedPoint(vectorSchema, "x", ROW({"v", "x"}, BIGINT())));
   VELOX_ASSERT_USER_THROW(
-      std::make_shared<FixedPointNode>(
-          "fp",
-          std::vector<StateDeclarationPtr>{
-              vectorN(),
-              std::make_shared<HashTableStateDeclaration>(
-                  "h", htSchema, std::vector<std::string>{"k"})},
-          std::vector<PlanNodePtr>{badArityJoin},
-          ConvergenceConfig{
-              .maxIterations = 5, .errorWhenMaxIterationReached = false},
-          "n"),
-      "output arity must equal probe columns plus hash table payload columns");
+      makeFixedPoint(vectorSchema, "x", ROW({"x", "w"}, BIGINT())),
+      "StateHashJoin output column must be a probe input column or a hash "
+      "table payload column: w");
+  VELOX_ASSERT_USER_THROW(
+      makeFixedPoint(ROW({"x", "v"}, BIGINT()), "x", ROW("v", BIGINT())),
+      "StateHashJoin output column is both a probe input column and a hash "
+      "table payload column: v");
+  VELOX_ASSERT_USER_THROW(
+      makeFixedPoint(
+          vectorSchema, "x", ROW({{"x", BIGINT()}, {"v", VARCHAR()}})),
+      "StateHashJoin output column type must match its source column: v");
+  // A table key is not a payload column.
+  VELOX_ASSERT_USER_THROW(
+      makeFixedPoint(vectorSchema, "x", ROW({"x", "k"}, BIGINT())),
+      "StateHashJoin output column must be a probe input column or a hash "
+      "table payload column: k");
 
   // A StateHashJoin's probe key types must match the hash table's build key
   // types.
@@ -276,15 +332,14 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "h",
       std::vector<std::string>{"k"},
       ROW({"k", "v"}, {VARCHAR(), BIGINT()}),
-      std::make_shared<StateSourceNode>(
-          "s", "probe", varcharProbe, /*delta=*/true));
+      readAll("s", "probe", varcharProbe, /*delta=*/true));
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
           std::vector<StateDeclarationPtr>{
               std::make_shared<VectorStateDeclaration>("probe", varcharProbe),
               std::make_shared<HashTableStateDeclaration>(
-                  "h", htSchema, std::vector<std::string>{"k"})},
+                  "h", hashTableSchema, std::vector<std::string>{"k"})},
           std::vector<PlanNodePtr>{badKeyTypeJoin},
           ConvergenceConfig{
               .maxIterations = 5, .errorWhenMaxIterationReached = false},
@@ -294,31 +349,11 @@ TEST_F(FixedPointPlanNodesTest, validation) {
   // Probe keys are resolved by name, so a probe key that is not the leading
   // probe column is accepted, and a missing one is rejected.
   auto trailingKeyProbe = ROW({{"p", VARCHAR()}, {"k", BIGINT()}});
-  auto makeTrailingKeyNode = [&](const std::string& probeKey) {
-    auto join = std::make_shared<StateHashJoinNode>(
-        "j",
-        "h",
-        std::vector<std::string>{probeKey},
-        ROW({{"p", VARCHAR()}, {"k", BIGINT()}, {"v", BIGINT()}}),
-        std::make_shared<StateSourceNode>(
-            "s", "probe", trailingKeyProbe, /*delta=*/true));
-    return std::make_shared<FixedPointNode>(
-        "fp",
-        std::vector<StateDeclarationPtr>{
-            std::make_shared<VectorStateDeclaration>("probe", trailingKeyProbe),
-            std::make_shared<VectorStateDeclaration>(
-                "out",
-                ROW({{"p", VARCHAR()}, {"k", BIGINT()}, {"v", BIGINT()}})),
-            std::make_shared<HashTableStateDeclaration>(
-                "h", htSchema, std::vector<std::string>{"k"})},
-        std::vector<PlanNodePtr>{join},
-        ConvergenceConfig{
-            .maxIterations = 5, .errorWhenMaxIterationReached = false},
-        "out");
-  };
-  EXPECT_NO_THROW(makeTrailingKeyNode("k"));
+  const auto trailingKeyOutput =
+      ROW({{"p", VARCHAR()}, {"k", BIGINT()}, {"v", BIGINT()}});
+  EXPECT_NO_THROW(makeFixedPoint(trailingKeyProbe, "k", trailingKeyOutput));
   VELOX_ASSERT_USER_THROW(
-      makeTrailingKeyNode("missing"),
+      makeFixedPoint(trailingKeyProbe, "missing", trailingKeyOutput),
       "probe key is not a probe input column: missing");
 
   // A null body plan is rejected with a clean error rather than crashing.
@@ -340,14 +375,13 @@ TEST_F(FixedPointPlanNodesTest, validation) {
 
   // An initial plan must not read state -- it runs in Phase 1 before state
   // exists.
-  auto stateReadingInitial =
-      std::make_shared<StateSourceNode>("s", "n", vecSchema, /*delta=*/true);
+  auto stateReadingInitial = readAll("s", "n", vectorSchema, /*delta=*/true);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
           std::vector<StateDeclarationPtr>{
               std::make_shared<VectorStateDeclaration>(
-                  "n", vecSchema, stateReadingInitial, /*append=*/true)},
+                  "n", vectorSchema, stateReadingInitial, /*append=*/true)},
           std::vector<PlanNodePtr>{body},
           ConvergenceConfig{
               .maxIterations = 5, .errorWhenMaxIterationReached = false},
@@ -636,11 +670,7 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
     auto convergenceSchema = ROW("c", BOOLEAN());
     auto convergence = ConvergenceConfig::globalVerdict(
         {shuffleOut(
-             "cp",
-             std::make_shared<StateSourceNode>(
-                 "cs", "n", schema, /*delta=*/false),
-             3,
-             schema),
+             "cp", readAll("cs", "n", schema, /*delta=*/false), 3, schema),
          PartitionedOutputNode::single(
              "cg", schema, "Presto", exchange("ce", schema))},
         verdict("cv", exchange("cx", schema)),
@@ -656,8 +686,7 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   // Workers that each decide after a convergence shuffle could disagree, so
   // the verdict runs on every worker over its own state, or on worker 0 alone.
   {
-    auto convergenceSource =
-        std::make_shared<StateSourceNode>("cs", "n", schema, /*delta=*/false);
+    auto convergenceSource = readAll("cs", "n", schema, /*delta=*/false);
     auto decideOnEach = [&](const PlanNodePtr& producer,
                             StageType rootType,
                             std::optional<int32_t> numPartitions) {
@@ -692,8 +721,7 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   // 0's own state, starting with a StateSourceNode, and the body must shuffle,
   // which keeps the workers in step.
   {
-    auto convergenceSource =
-        std::make_shared<StateSourceNode>("cs", "n", schema, /*delta=*/false);
+    auto convergenceSource = readAll("cs", "n", schema, /*delta=*/false);
     VELOX_ASSERT_USER_THROW(
         fixedPoint(
             {stateSource()},
@@ -728,8 +756,7 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
                     beside(
                         "cb",
                         exchange("ce", schema),
-                        std::make_shared<StateSourceNode>(
-                            "cs2", "n", schema, /*delta=*/false))),
+                        readAll("cs2", "n", schema, /*delta=*/false))),
                 5)),
         "a convergence plan that reads state must run on every worker");
 
@@ -852,10 +879,7 @@ TEST_F(FixedPointPlanNodesTest, deltaEmptyValidation) {
       std::vector<StateDeclarationPtr>{std::make_shared<VectorStateDeclaration>(
           "m", schema, /*initialPlan=*/nullptr, /*append=*/true)},
       std::vector<PlanNodePtr>{
-          shuffleOut(
-              "ip",
-              std::make_shared<StateSourceNode>(
-                  "is", "m", schema, /*delta=*/true)),
+          shuffleOut("ip", readAll("is", "m", schema, /*delta=*/true)),
           std::make_shared<ExchangeNode>("ie", schema, "Presto")},
       ConvergenceConfig{
           .maxIterations = 5, .errorWhenMaxIterationReached = false},
@@ -915,8 +939,7 @@ TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
 TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
   auto verdictSchema = ROW("converged", BOOLEAN());
   auto verdictSource = [&](const std::string& id, const std::string& entry) {
-    return std::make_shared<StateSourceNode>(
-        id, entry, verdictSchema, /*delta=*/false);
+    return readAll(id, entry, verdictSchema, /*delta=*/false);
   };
   // A loop over its own BOOLEAN entry, shuffling 'numPartitions' ways, so it
   // can sit in a convergence chain whose last plan must emit one BOOLEAN.

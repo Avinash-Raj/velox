@@ -191,6 +191,9 @@ struct PlanSummaryOptions {
   AggregateOptions aggregate = {};
 };
 
+class PlanNode;
+using PlanNodePtr = std::shared_ptr<const PlanNode>;
+
 class PlanNode : public ISerializable {
  public:
   explicit PlanNode(PlanNodeId id) : id_{std::move(id)} {}
@@ -207,8 +210,7 @@ class PlanNode : public ISerializable {
 
   virtual const RowTypePtr& outputType() const = 0;
 
-  virtual const std::vector<std::shared_ptr<const PlanNode>>& sources()
-      const = 0;
+  virtual const std::vector<PlanNodePtr>& sources() const = 0;
 
   /// Accepts a visitor to visit this plan node.
   /// Implementations of this class should implement it as
@@ -347,6 +349,20 @@ class PlanNode : public ISerializable {
         root, [&](const auto* node) { return node->id() == id; });
   }
 
+ protected:
+  // A plan the node runs itself, besides its sources, with a label that names
+  // its role, such as "Body" for a fixed point's body.
+  struct LabeledNestedPlan {
+    std::string label;
+    PlanNodePtr plan;
+  };
+
+  // The plans the node runs itself, which toString() prints after the sources,
+  // each under its label. Empty for most nodes.
+  virtual std::vector<LabeledNestedPlan> labeledNestedPlans() const {
+    return {};
+  }
+
  private:
   // The details of the plan node in textual format.
   virtual void addDetails(std::stringstream& stream) const = 0;
@@ -384,8 +400,6 @@ class PlanNode : public ISerializable {
 
   const PlanNodeId id_;
 };
-
-using PlanNodePtr = std::shared_ptr<const PlanNode>;
 
 class ValuesNode : public PlanNode {
  public:
@@ -3762,11 +3776,11 @@ class HashJoinNode : public AbstractJoinNode {
       const override;
 
   bool canSpill(const QueryConfig& queryConfig) const override {
-    // NOTE: as for now, we don't allow spilling for null-aware anti-join with
-    // filter set. It requires to cross join the null-key probe rows with all
-    // the build-side rows for filter evaluation which is not supported under
-    // spilling.
-    return !(isAntiJoin() && nullAware_ && filter() != nullptr) &&
+    // Null-aware anti and left semi project joins with a filter require
+    // evaluating null-key probe rows against all build-side rows, which is not
+    // supported under spilling.
+    return !((isAntiJoin() || isLeftSemiProjectJoin()) && nullAware_ &&
+             filter() != nullptr) &&
         queryConfig.joinSpillEnabled();
   }
 

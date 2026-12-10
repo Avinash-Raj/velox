@@ -37,6 +37,8 @@ struct HashTableEntry {
   int32_t numKeys{0};
 };
 
+class Task;
+
 /// Holds the named state entries of a fixed point computation that survive
 /// across iterations.  Entries are stored in a dedicated memory pool that
 /// outlives the per-iteration sub-tasks, so the vectors and hash table remain
@@ -46,6 +48,10 @@ class PersistentState {
   explicit PersistentState(std::shared_ptr<memory::MemoryPool> pool)
       : pool_{std::move(pool)} {}
 
+  /// The state the fixed-point state operators of 'task' read (see
+  /// Task::fixedPointState()).  Fails if 'task' has none.
+  static std::shared_ptr<PersistentState> ofSubTask(const Task& task);
+
   /// The pool the entries are allocated in.  A holder of the pool keeps the
   /// vectors and hash tables it took from this store valid after the store is
   /// destroyed.
@@ -53,11 +59,14 @@ class PersistentState {
     return pool_;
   }
 
-  /// Registers Vector entry 'name' with its append mode (from its
+  /// Registers Vector entry 'name' with its schema and append mode (from its
   /// VectorStateDeclaration), creating it empty.  Append entries accumulate
   /// across iterations; replace entries (the default) are overwritten by each
   /// write.  Call once, before any write.
-  void declareVector(std::string_view name, bool append);
+  void declareVector(std::string_view name, RowTypePtr schema, bool append);
+
+  /// The declared schema of Vector entry 'name'.  Fails if it is not declared.
+  RowTypePtr vectorSchema(std::string_view name) const;
 
   /// Replaces the Vector entry 'name' with a deep copy of 'batches' allocated
   /// in this store's pool, regardless of the entry's mode.  Empty batches are
@@ -98,10 +107,6 @@ class PersistentState {
   /// iterations.
   std::optional<HashTableEntry> getHashTable(std::string_view name) const;
 
-  /// Whether entry 'name' is declared here.  Used to resolve a state reference
-  /// to the fixed point that declares it when one is nested inside another.
-  bool hasVector(std::string_view name) const;
-
   bool hasHashTable(std::string_view name) const;
 
  private:
@@ -112,8 +117,10 @@ class PersistentState {
   // the current value, for an append entry the accumulation that forms the
   // output.  'frontier' is meaningful only for an append entry -- the rows of
   // the most recent write, the delta an in-loop StateSource reads (e.g. a
-  // recursive CTE's working frontier).
+  // recursive CTE's working frontier).  'schema' is the declared row type,
+  // which StateSource resolves column names against.
   struct VectorEntry {
+    RowTypePtr schema;
     bool append{false};
     std::vector<RowVectorPtr> batches;
     std::vector<RowVectorPtr> frontier;

@@ -27,6 +27,11 @@ struct MapConcatConfig {
   /// output row.
   bool emptyForNull{false};
 
+  /// With 'emptyForNull', keeps a row null when every input is null instead of
+  /// making it an empty map. Has no effect without 'emptyForNull', where a row
+  /// with any null input is already null.
+  bool keepNullIfAllInputsNull{false};
+
   /// Throw an exception when duplicate keys are found across inputs.
   bool throwOnDuplicateKeys{false};
 };
@@ -41,7 +46,10 @@ struct MapConcatConfig {
 /// constant, the result is a FlatMapVector. A key that only one input has
 /// shares the map values of that input instead of copying them, and entry
 /// order within a map is not defined. When every input is a MapVector, the
-/// result is a MapVector. Mixing the two encodings fails.
+/// result is a MapVector whose entries follow the order in which their keys
+/// first appear in the inputs, so a duplicate key keeps the position of its
+/// first occurrence. When the inputs mix the two, the result is a
+/// FlatMapVector, and the entries of each MapVector are copied into it.
 VectorPtr mapConcat(
     memory::MemoryPool* pool,
     const TypePtr& outputType,

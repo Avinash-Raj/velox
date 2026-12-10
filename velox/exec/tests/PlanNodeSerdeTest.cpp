@@ -614,6 +614,29 @@ TEST_F(PlanNodeSerdeTest, project) {
   testSerde(plan);
 }
 
+TEST_F(PlanNodeSerdeTest, projectSharedSubexpressions) {
+  // Each level is plus(x, x) of the level below, so the expression has 30
+  // nodes but 2^30 paths to c0.
+  core::TypedExprPtr sum =
+      std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0");
+  for (auto i = 0; i < 30; ++i) {
+    sum = std::make_shared<core::CallTypedExpr>(BIGINT(), "plus", sum, sum);
+  }
+
+  auto plan = PlanBuilder()
+                  .values(data_)
+                  .addNode([&](const auto& id, const auto& source) {
+                    return std::make_shared<core::ProjectNode>(
+                        id,
+                        std::vector<std::string>{"sum"},
+                        std::vector<core::TypedExprPtr>{sum},
+                        source);
+                  })
+                  .planNode();
+
+  testSerde(plan);
+}
+
 TEST_F(PlanNodeSerdeTest, parallelProjet) {
   auto plan = PlanBuilder()
                   .values(data_)
@@ -1507,12 +1530,14 @@ TEST_F(PlanNodeSerdeTest, fixedPointThreeDegrees) {
                   .stateHashJoin("graph", {"id"}, joinOutput)
                   .project({"dst AS id", "depth + 1 AS depth"})
                   .planNode();
-  // Converged once the last iteration appended no rows.
-  auto convergence = builder.newPlan()
-                         .stateSource("reach", people, /*delta=*/true)
-                         .singleAggregation({}, {"count(1)"})
-                         .project({"a0 = 0 AS converged"})
-                         .planNode();
+  // Converged once the last iteration appended no rows. The read takes only
+  // 'depth', named 'd'.
+  auto convergence =
+      builder.newPlan()
+          .stateSource("reach", {"depth"}, ROW("d", BIGINT()), /*delta=*/true)
+          .singleAggregation({}, {"count(1)"})
+          .project({"a0 = 0 AS converged"})
+          .planNode();
 
   auto plan =
       builder.newPlan()
@@ -1561,6 +1586,15 @@ TEST_F(PlanNodeSerdeTest, fixedPointThreeDegrees) {
       dynamic_cast<const core::StateSourceNode*>(join->sources()[0].get());
   ASSERT_NE(bodySource, nullptr);
   EXPECT_TRUE(bodySource->delta());
+  EXPECT_EQ(bodySource->stateColumns(), people->names());
+
+  // The convergence read's state columns survive.
+  const auto* convergenceSource =
+      core::PlanNode::findFirstNode<core::StateSourceNode>(
+          fixedPoint->convergenceConfig().plan->stages()[0].plan.get());
+  ASSERT_NE(convergenceSource, nullptr);
+  EXPECT_EQ(
+      convergenceSource->stateColumns(), std::vector<std::string>{"depth"});
 }
 
 TEST_F(PlanNodeSerdeTest, fixedPointDistributed) {

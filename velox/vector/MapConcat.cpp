@@ -29,92 +29,100 @@ struct UpdateSource {
   int8_t sourceIndex;
 };
 
+// Defines how UpdateMapRow stores and hashes map keys of native type T. 'Key'
+// holds the value of a primitive key, and 'at' reads it from a decoded vector.
 template <typename T>
-class UpdateMapRow {
- public:
-  // Returns true if the key was newly inserted, false if it overwrote an
-  // existing entry.
-  bool insert(
-      const DecodedVector* decoded,
-      vector_size_t entryIndex,
-      int8_t sourceIndex) {
-    auto [iter, inserted] = values_.insert_or_assign(
-        decoded->valueAt<T>(entryIndex), UpdateSource{entryIndex, sourceIndex});
-    return inserted;
-  }
+struct UpdateMapKey {
+  using Key = T;
+  using Hasher = folly::f14::DefaultHasher<T>;
 
-  template <typename F>
-  void forEachEntry(F&& func) const {
-    for (auto& [_, source] : values_) {
-      func(source);
-    }
+  static Key at(const DecodedVector* decoded, vector_size_t index) {
+    return decoded->valueAt<T>(index);
   }
-
-  size_t size() const {
-    return values_.size();
-  }
-
-  void reserve(size_t capacity) {
-    values_.reserve(capacity);
-  }
-
-  void clear() {
-    values_.clear();
-  }
-
- private:
-  folly::F14FastMap<T, UpdateSource> values_;
 };
 
+// Defines how UpdateMapRow stores and hashes complex keys and keys whose type
+// provides custom comparison. 'Key' refers to a key in the base vector, and
+// 'Hasher' and 'Key::operator==' hash and compare it by value.
 template <>
-class UpdateMapRow<void> {
- public:
-  bool insert(
-      const DecodedVector* decoded,
-      vector_size_t entryIndex,
-      int8_t sourceIndex) {
-    auto [iter, inserted] = references_.insert_or_assign(
-        Reference{decoded->base(), decoded->index(entryIndex)},
-        UpdateSource{entryIndex, sourceIndex});
-    return inserted;
-  }
-
-  template <typename F>
-  void forEachEntry(F&& func) const {
-    for (auto& [_, source] : references_) {
-      func(source);
-    }
-  }
-
-  size_t size() const {
-    return references_.size();
-  }
-
-  void reserve(size_t capacity) {
-    references_.reserve(capacity);
-  }
-
-  void clear() {
-    references_.clear();
-  }
-
- private:
-  struct Reference {
+struct UpdateMapKey<void> {
+  struct Key {
     const BaseVector* base;
     vector_size_t index;
 
-    bool operator==(const Reference& other) const {
+    bool operator==(const Key& other) const {
       return base->equalValueAt(other.base, index, other.index);
     }
   };
 
-  struct ReferenceHasher {
-    uint64_t operator()(const Reference& key) const {
+  struct Hasher {
+    uint64_t operator()(const Key& key) const {
       return key.base->hashValueAt(key.index);
     }
   };
 
-  folly::F14FastMap<Reference, UpdateSource, ReferenceHasher> references_;
+  static Key at(const DecodedVector* decoded, vector_size_t index) {
+    return Key{decoded->base(), decoded->index(index)};
+  }
+};
+
+// Merges the entries of one map row. Visits the distinct keys in the order of
+// their first occurrence, each with the source of its last occurrence.
+template <typename T>
+class UpdateMapRow {
+ public:
+  // Returns true if the key was newly inserted, false if it overwrote an
+  // existing entry. Requires a prior reserve() for every entry of the row.
+  bool insert(
+      const DecodedVector* decoded,
+      vector_size_t entryIndex,
+      int8_t sourceIndex) {
+    // A new key's position is the number of distinct keys inserted before it.
+    auto [iter, inserted] = positions_.try_emplace(
+        UpdateMapKey<T>::at(decoded, entryIndex),
+        static_cast<vector_size_t>(positions_.size()));
+    VELOX_DCHECK_LT(static_cast<size_t>(iter->second), sources_.size());
+    sources_[iter->second] = UpdateSource{entryIndex, sourceIndex};
+    return inserted;
+  }
+
+  template <typename F>
+  void forEachEntry(F&& func) const {
+    const auto numKeys = positions_.size();
+    for (size_t i = 0; i < numKeys; ++i) {
+      func(sources_[i]);
+    }
+  }
+
+  size_t size() const {
+    return positions_.size();
+  }
+
+  void reserve(size_t capacity) {
+    positions_.reserve(capacity);
+    if (sources_.size() < capacity) {
+      sources_.resize(capacity);
+    }
+  }
+
+  void clear() {
+    positions_.clear();
+  }
+
+ private:
+  // Maps each distinct key to its position among the distinct keys in the order
+  // of their first occurrence.
+  folly::F14FastMap<
+      typename UpdateMapKey<T>::Key,
+      vector_size_t,
+      typename UpdateMapKey<T>::Hasher>
+      positions_;
+
+  // Source of the last occurrence of each distinct key, indexed by its
+  // position. Only the first size() elements belong to the current row.
+  // reserve() sizes it for the whole row so that insert() writes by index:
+  // push_back is not always inlined, and a call per entry slows down every row.
+  std::vector<UpdateSource> sources_;
 };
 
 // Returns the error message string for a duplicate key.
@@ -122,6 +130,29 @@ std::string duplicateKeyMessage(
     const DecodedVector& keys,
     vector_size_t entryIndex) {
   return keys.base()->toString(keys.index(entryIndex));
+}
+
+// Returns nulls that are set where every input is null, or null when some
+// input has no nulls, so that no row can have all inputs null.
+BufferPtr allInputsNull(
+    std::span<DecodedVector* const> inputs,
+    const SelectivityVector& rows,
+    memory::MemoryPool* pool) {
+  const auto numRows = rows.end();
+  BufferPtr resultNulls;
+  for (auto* input : inputs) {
+    const auto* nulls = input->nulls(&rows);
+    if (nulls == nullptr) {
+      return nullptr;
+    }
+    if (resultNulls == nullptr) {
+      resultNulls = allocateNulls(numRows, pool);
+      bits::copyBits(nulls, 0, resultNulls->asMutable<uint64_t>(), 0, numRows);
+    } else {
+      bits::orBits(resultNulls->asMutable<uint64_t>(), nulls, 0, numRows);
+    }
+  }
+  return resultNulls;
 }
 
 template <TypeKind kKeyTypeKind>
@@ -150,6 +181,8 @@ MapVectorPtr mapConcatImpl(
         bits::andBits(newNulls->asMutable<uint64_t>(), nulls, 0, numRows);
       }
     }
+  } else if (config.keepNullIfAllInputsNull) {
+    newNulls = allInputsNull(inputs, rows, pool);
   }
 
   // Step 2: Decode keys for all inputs.
@@ -376,10 +409,13 @@ bool isNullConstant(const DecodedVector& decoded) {
   return decoded.isConstantMapping() && decoded.isNullAt(0);
 }
 
-// Checks that every map is a flat map with the result's key type and returns
-// the total number of their distinct keys, which bounds the result's. Unless
+// Checks that every map is a flat map or a regular map with the result's key
+// type and returns the number of distinct keys of the flat maps plus the number
+// of entries of the regular maps, a rough guess at the result's keys. Unless
 // null maps count as empty, also sets 'resultNulls' to the rows where every map
-// is not null, or leaves it null when no map has nulls.
+// is not null, or leaves it null when no map has nulls. With
+// 'keepNullIfAllInputsNull', sets it to the rows where some map is not null
+// instead.
 vector_size_t estimateKeySizeAndCheckTypes(
     std::span<DecodedVector* const> maps,
     const SelectivityVector& rows,
@@ -389,16 +425,27 @@ vector_size_t estimateKeySizeAndCheckTypes(
     BufferPtr& resultNulls) {
   const auto numRows = rows.end();
   vector_size_t maxNumKeys{0};
+  auto checkKeyType = [&](const TypePtr& mapKeyType) {
+    VELOX_CHECK(
+        *keyType == *mapKeyType,
+        "Map key type mismatch: {} vs {}",
+        keyType->toString(),
+        mapKeyType->toString());
+  };
+  if (config.emptyForNull && config.keepNullIfAllInputsNull) {
+    resultNulls = allInputsNull(maps, rows, pool);
+  }
   for (auto* map : maps) {
-    if (!isNullConstant(*map)) {
-      const auto* flatMap = map->base()->asChecked<FlatMapVector>();
-      const auto& mapKeyType = flatMap->distinctKeys()->type();
-      VELOX_CHECK(
-          *keyType == *mapKeyType,
-          "Map key type mismatch: {} vs {}",
-          keyType->toString(),
-          mapKeyType->toString());
+    if (const auto* regularMap = map->base()->as<MapVector>();
+        regularMap != nullptr && !isNullConstant(*map)) {
+      checkKeyType(regularMap->mapKeys()->type());
+      maxNumKeys += regularMap->mapKeys()->size();
+    } else if (const auto* flatMap = map->base()->as<FlatMapVector>();
+               flatMap != nullptr && !isNullConstant(*map)) {
+      checkKeyType(flatMap->distinctKeys()->type());
       maxNumKeys += flatMap->numDistinctKeys();
+    } else if (!isNullConstant(*map)) {
+      VELOX_FAIL("Unsupported map encoding: {}", map->base()->encoding());
     }
     if (config.emptyForNull) {
       continue;
@@ -446,11 +493,97 @@ BufferPtr generateResultRowsBuffer(
   return nullptr;
 }
 
+void pullFromMap(
+    const DecodedVector& decoded,
+    const uint64_t* rowBits,
+    const SelectivityVector& rows,
+    const TypePtr& valueType,
+    const MapConcatConfig& config,
+    memory::MemoryPool* pool,
+    VectorPtr& keys,
+    vector_size_t& numKeys,
+    folly::F14FastMap<KeyAt, vector_size_t, KeyAtHasher>& keyChannels,
+    std::vector<VectorPtr>& mapValues,
+    std::vector<BufferPtr>& inMaps,
+    std::vector<bool>& isOriginal) {
+  if (detail::isAllNullVector(*decoded.base())) {
+    return;
+  }
+  const auto numRows = rows.end();
+  const auto& map = *decoded.base()->asUnchecked<MapVector>();
+  const auto& entryKeys = map.mapKeys();
+  const auto numKeysBefore = numKeys;
+  std::vector<std::vector<BaseVector::CopyRange>> valueRanges(numKeys);
+  std::vector<BufferPtr> keyRows(numKeys);
+  bits::forEachSetBit(
+      rowBits, rows.begin(), rows.end(), [&](vector_size_t row) {
+        const auto mapRow = decoded.index(row);
+        const auto offset = map.offsetAt(mapRow);
+        for (auto entry = offset; entry < offset + map.sizeAt(mapRow);
+             ++entry) {
+          VELOX_CHECK(!entryKeys->isNullAt(entry), "Map key cannot be null");
+          auto [it, inserted] = keyChannels.try_emplace(
+              KeyAt{entryKeys.get(), static_cast<column_index_t>(entry)},
+              numKeys);
+          if (inserted) {
+            keys->copy(entryKeys.get(), numKeys++, entry, 1);
+            valueRanges.emplace_back();
+            keyRows.emplace_back();
+          }
+          const auto channel = it->second;
+          if (keyRows[channel] == nullptr) {
+            keyRows[channel] =
+                AlignedBuffer::allocate<bool>(numRows, pool, false);
+          }
+          auto* rawKeyRows = keyRows[channel]->asMutable<uint64_t>();
+          if (bits::isBitSet(rawKeyRows, row)) {
+            if (config.throwOnDuplicateKeys) {
+              VELOX_USER_FAIL(
+                  "Duplicate map key was found: {}",
+                  entryKeys->wrappedVector()->toString(
+                      entryKeys->wrappedIndex(entry)));
+            }
+            valueRanges[channel].back().sourceIndex = entry;
+          } else {
+            bits::setBit(rawKeyRows, row);
+            valueRanges[channel].push_back({entry, row, 1});
+          }
+        }
+      });
+  for (vector_size_t channel = 0; channel < numKeys; ++channel) {
+    if (keyRows[channel] == nullptr) {
+      continue;
+    }
+    auto values = BaseVector::create(valueType, numRows, pool);
+    values->copyRanges(map.mapValues().get(), valueRanges[channel]);
+    if (channel >= numKeysBefore) {
+      mapValues.push_back(std::move(values));
+      inMaps.push_back(std::move(keyRows[channel]));
+      isOriginal.push_back(false);
+    } else {
+      isOriginal[channel] = FlatMapVector::mergeChannels(
+          rows,
+          values,
+          std::move(keyRows[channel]),
+          isOriginal[channel],
+          numRows,
+          pool,
+          config.throwOnDuplicateKeys,
+          *keys,
+          channel,
+          mapValues[channel],
+          inMaps[channel]);
+    }
+  }
+}
+
 // Concatenates the maps one at a time. A key the result does not have yet
 // shares the map's values. A key it already has is copied into values of its
 // own the first time, and later maps copy over it, so the last map wins.
 // Output keys are in the order they are first seen. When they are exactly the
 // keys of the first flat map, the result keeps its distinct keys and key index.
+// The entries of a regular map are copied into the result keys row by row,
+// with the last of duplicate keys in a row winning.
 FlatMapVectorPtr flatMapConcat(
     memory::MemoryPool* pool,
     const TypePtr& outputType,
@@ -490,7 +623,6 @@ FlatMapVectorPtr flatMapConcat(
       continue;
     }
     auto& decoded = *maps[i];
-    const auto& flatMap = *decoded.base()->asUnchecked<FlatMapVector>();
     auto mapRows = resultRowsBuffer;
     const auto* rawNulls = decoded.nulls(&rows);
     if (config.emptyForNull && rawNulls != nullptr) {
@@ -502,6 +634,23 @@ FlatMapVectorPtr flatMapConcat(
           0,
           numRows);
     }
+    if (decoded.base()->encoding() != VectorEncoding::Simple::FLAT_MAP) {
+      pullFromMap(
+          decoded,
+          mapRows != nullptr ? mapRows->as<uint64_t>() : selectedRowBits,
+          rows,
+          outputType->asMap().valueType(),
+          config,
+          pool,
+          keys,
+          numKeys,
+          keyChannels,
+          mapValues,
+          inMaps,
+          isOriginal);
+      continue;
+    }
+    const auto& flatMap = *decoded.base()->asUnchecked<FlatMapVector>();
     DecodedVector::DictionaryWrapping wrapping;
     if (!decoded.isIdentityMapping() && !decoded.isConstantMapping()) {
       wrapping = decoded.dictionaryWrapping(*pool, rows);
@@ -624,6 +773,7 @@ VectorPtr mapConcat(
   VELOX_CHECK_LT(inputs.size(), std::numeric_limits<int8_t>::max());
   switch (mapsToConcatEncodings(inputs)) {
     case ConcatEncoding::kFlatMap:
+    case ConcatEncoding::kMixed:
       return flatMapConcat(pool, outputType, inputs, rows, config);
     case ConcatEncoding::kMap: {
       const auto& keyType = outputType->asMap().keyType();
@@ -643,9 +793,6 @@ VectorPtr mapConcat(
           rows,
           config);
     }
-    case ConcatEncoding::kMixed:
-      VELOX_NYI(
-          "map_concat does not support mixing flat maps and regular maps");
   }
   VELOX_UNREACHABLE();
 }
