@@ -3941,7 +3941,7 @@ void appendNullMaskSegments(
     const auto child = column.child(field);
     VELOX_CHECK(
         child.offset() == 0 && child.size() == column.size(),
-        "ROW field not aligned with its parent in branch masking");
+        "ROW field not aligned with its parent in row masking");
     appendNullMaskSegments(child, rowMask, segmentMasks, segmentOffsets);
   }
 }
@@ -4018,7 +4018,7 @@ MaskedInputs maskInputRows(
     VELOX_CHECK_EQ(
         input.offset(),
         0,
-        "Non-zero column_view offset not yet supported in branch masking");
+        "Non-zero column_view offset not yet supported in row masking");
     rowCount = input.size();
     appendNullMaskSegments(input, rowMask, segmentMasks, segmentOffsets);
   }

@@ -282,9 +282,7 @@ bool isOpAndInputsSupported(
 // Check if the expression (name + input types) is supported in AST.
 // `narrowOperands` rejects calls whose operands need row narrowing; pass false
 // for a join filter call that reads both sides.
-bool isAstExprSupported(
-    const core::TypedExprPtr& expr,
-    bool narrowOperands = true) {
+bool isAstExprSupported(const core::TypedExprPtr& expr, bool narrowOperands) {
   using Op = cudf::ast::ast_operator;
 
   // Root literals use a scalar fill rather than a decimal AST operation.
