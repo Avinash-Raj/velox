@@ -3437,7 +3437,7 @@ class CudfPrestoCastTest : public CudfSimpleFilterProjectTest {
         columns.front()->view(),
         cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
         stream,
-        mr);
+        cudf_velox::withTempMr(mr));
     return evaluate(
         makeTypedExpr(expr, input->rowType()),
         input->rowType(),
