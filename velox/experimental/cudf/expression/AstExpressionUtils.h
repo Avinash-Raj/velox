@@ -364,7 +364,10 @@ bool isAstExprSupported(
     // to their special-form evaluator, which narrows each operand's rows.
     // A join filter's rows are probe and build pairs, which one side's
     // operand can't be narrowed to, so a call reading both sides stays in
-    // the AST and keeps the join on its AST path.
+    // the AST and keeps the join on its AST path. Its precomputed operands
+    // still run on every row of their side, matched or not, so one that can
+    // fail, such as a subscript past an array's end, may raise where the CPU,
+    // which filters only the matched pairs, would not.
     if (narrowOperands && needsOperandNarrowing(expr)) {
       return false;
     }

@@ -107,13 +107,9 @@ using CudfCanEvaluate = std::function<
     bool(const core::TypedExprPtr& expr, const core::QueryConfig& config)>;
 
 /// Optional check that the function's kernel, for `expr`, fails the whole batch
-/// when one row holds a value it rejects, e.g. a DECIMAL divide by zero or an
-/// array index out of bounds, where Velox CPU fails only if it evaluates that
-/// row. Such kernels pass a null row, so a special form that nulls the rows
-/// Velox CPU would not evaluate, in each input column and in each field of a
-/// ROW input, keeps them from failing; see registerCudfSpecialForm(). A
-/// null-aware function between the two, e.g. coalesce, can still make such a
-/// row valid again.
+/// on one row's value, e.g. a DECIMAL divide by zero, where Velox CPU fails
+/// only if it evaluates that row. Special forms null the rows Velox CPU would
+/// skip, which such kernels pass; a function like coalesce can undo that.
 using CudfFailsOnInvalidRow =
     std::function<bool(const core::TypedExprPtr& expr)>;
 
@@ -227,14 +223,10 @@ class FunctionExpression : public CudfExpression {
   RowTypePtr inputRowSchema_;
 };
 
-/// Evaluates AND and OR, handing each operand that can fail on a row
-/// (hasFailFastSubexpr) only the rows the operands before it leave undecided.
-/// LogicalFunction folds operands that were each materialized over every row,
-/// so otherwise a guard like d <> 0 would not keep q / d off the zero rows.
-/// AND and OR give the same result in any operand order, so the operands that
-/// cannot fail run first and guard the rest wherever they are written, as on
-/// Velox CPU, whose ConjunctExpr clears a row's error once any operand decides
-/// that row. Stops once every row is decided.
+/// Evaluates AND and OR, handing each operand that can fail only the rows the
+/// operands before it leave undecided, so a guard like d <> 0 keeps q / d off
+/// the zero rows. The operands that cannot fail run first, so a guard works in
+/// either order, as on Velox CPU. Stops once every row is decided.
 class ConjunctExpression : public CudfExpression {
  public:
   /// Builds the function and its operand evaluators with the session config.
@@ -263,11 +255,9 @@ class ConjunctExpression : public CudfExpression {
   std::vector<std::vector<cudf::size_type>> maskedColumns_;
 };
 
-/// Evaluates IF and single-branch SWITCH, handing each branch only the rows
-/// it supplies, the rows Velox CPU's SwitchExpr evaluates it on.
-/// SwitchFunction selects between branches that were each materialized over
-/// every row, so otherwise a fail-fast kernel in one branch would abort the
-/// batch over rows the condition discards.
+/// Evaluates IF and single-branch SWITCH, handing each branch that can fail
+/// only the rows it supplies, so a fail-fast kernel in one branch does not
+/// abort the batch over rows the condition discards.
 class ConditionalExpression : public CudfExpression {
  public:
   /// Builds the function and its operand evaluators with the session config.

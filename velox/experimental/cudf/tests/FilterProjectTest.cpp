@@ -16,6 +16,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/AstExpressionUtils.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
@@ -3359,6 +3360,36 @@ TEST_F(CudfPrestoFunctionTest, constantArgumentNeedsNoOperandNarrowing) {
 
   EXPECT_FALSE(needsNarrowing("if(a[3] > 0, i, n)"));
   EXPECT_TRUE(needsNarrowing("if(guard, a[3], n)"));
+}
+
+// An and/or reading both join sides stays in the AST even when an operand can
+// fail, so only t_arr[2] is precomputed, on the probe side. A non-AST
+// subexpression reading both sides cannot be precomputed on either.
+TEST_F(CudfPrestoFunctionTest, joinFilterConjunctStaysOnAst) {
+  const auto probeType =
+      ROW({{"t_k", INTEGER()}, {"t_date", DATE()}, {"t_arr", ARRAY(BIGINT())}});
+  const auto buildType = ROW({{"u_k", INTEGER()}, {"u_date", DATE()}});
+  const auto rowType = ROW(
+      {{"t_k", INTEGER()},
+       {"t_date", DATE()},
+       {"t_arr", ARRAY(BIGINT())},
+       {"u_k", INTEGER()},
+       {"u_date", DATE()}});
+  const auto spansBothSides = [&](const std::string& filter) {
+    SCOPED_TRACE(filter);
+    return cudf_velox::hasNonAstSubexprSpanningBothSides(
+        cudf_velox::test_utils::optimizeTypedExpr(
+            filter, rowType, queryCtx_.get(), &execCtx_),
+        probeType,
+        buildType);
+  };
+
+  EXPECT_FALSE(spansBothSides("u_date >= t_date AND t_arr[2] > 0"));
+  EXPECT_FALSE(spansBothSides("t_arr[2] > 0 AND u_date >= t_date"));
+  EXPECT_FALSE(spansBothSides("u_date >= t_date OR t_arr[2] > 0"));
+
+  EXPECT_TRUE(
+      spansBothSides("u_date >= t_date AND element_at(t_arr, u_k) > 0"));
 }
 
 TEST_F(CudfSimpleFilterProjectTest, castToSmallInt) {

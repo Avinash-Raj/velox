@@ -3925,7 +3925,7 @@ struct MaskedInputs {
   std::vector<std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>>> masks;
 };
 
-/// Queues \p rowMask and the null mask of \p column, if it has one, as a
+/// Queues \p rowMask and the null mask of \p column, if it has a null, as a
 /// segment for segmented_bitmask_and, then does the same for each field of a
 /// ROW, which a field reference reads with the field's own null mask. Each
 /// field's segment holds \p rowMask and that field's null mask, not the parent
@@ -3936,7 +3936,7 @@ void appendNullMaskSegments(
     const RowMask& rowMask,
     std::vector<const cudf::bitmask_type*>& segmentMasks,
     std::vector<cudf::size_type>& segmentOffsets) {
-  if (column.nullable()) {
+  if (column.has_nulls()) {
     segmentMasks.push_back(rowMask.data());
     segmentMasks.push_back(column.null_mask());
     segmentOffsets.push_back(static_cast<cudf::size_type>(segmentMasks.size()));
@@ -3955,8 +3955,8 @@ void appendNullMaskSegments(
 
 /// Rebuilds \p column, and the fields of a ROW, over the masks
 /// appendNullMaskSegments queued for them, taken in the same order from
-/// \p combined starting at \p next. A column with no null mask takes
-/// \p rowMask itself.
+/// \p combined starting at \p next. A column with no null takes \p rowMask
+/// itself.
 cudf::column_view maskColumnRows(
     const cudf::column_view& column,
     const RowMask& rowMask,
@@ -3966,7 +3966,7 @@ cudf::column_view maskColumnRows(
     bool& borrowsRowMask) {
   const cudf::bitmask_type* nullMask = rowMask.data();
   cudf::size_type nullCount = rowMask.unsetCount;
-  if (column.nullable()) {
+  if (column.has_nulls()) {
     nullMask = reinterpret_cast<const cudf::bitmask_type*>(
         combined.masks[next]->data());
     nullCount = nullCounts[next];
@@ -3999,8 +3999,8 @@ cudf::column_view maskColumnRows(
 }
 
 /// \p inputs with \p rowMask ANDed into the null masks of the columns at
-/// \p columns. A column with no null mask takes \p rowMask as is, and the
-/// nullable ones share one segmented_bitmask_and.
+/// \p columns. A column with no null takes \p rowMask as is, and the ones
+/// with nulls share one segmented_bitmask_and.
 MaskedInputs maskInputRows(
     const std::vector<cudf::column_view>& inputs,
     const std::vector<cudf::size_type>& columns,
@@ -4174,7 +4174,8 @@ ColumnOrView ConjunctExpression::eval(
   std::optional<RowMask> undecided;
   for (size_t operand = 0; operand < subexpressions_.size(); ++operand) {
     const auto& columns = maskedColumns_[operand];
-    if (!undecided.has_value() || columns.empty()) {
+    if (!undecided.has_value() || undecided->unsetCount == 0 ||
+        columns.empty()) {
       operandResults.push_back(
           subexpressions_[operand]->eval(inputColumnViews, stream, mr));
     } else {
