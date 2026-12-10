@@ -6,7 +6,7 @@ title: Components and Maintainers
 ## Summary
 
 This page lists individuals of interest in the Velox community, as described in
-the [Technical Governance Mechanics](./technical-governance)
+the [Technical Governance Mechanics](./02-technical-governance.md)
 page. It is meant to be used by contributors and other stakeholders as a
 blueprint to find individuals responsible for different aspects of the project
 and codebase.
@@ -14,7 +14,7 @@ and codebase.
 Maintainership status is *lagging*, not *leading*, and it is only acquired
 through active participation and demonstration of skills and domain-specific
 knowledge. All individuals listed in this page are expected to uphold
-[Velox’s mission, design philosophy, and principles](./design-philosophy).
+[Velox’s mission, design philosophy, and principles](./01-design-philosophy.md).
 
 ## Project Leadership Council - PLC
 
@@ -33,7 +33,7 @@ and advocate for improvements in component design, tests, CI health, and
 developer documentation.
 
 Before working on a new feature or optimization, please review our
-[CONTRIBUTING.md](https://github.com/facebookincubator/velox/blob/main/CONTRIBUTING.md)
+[CONTRIBUTING.md](https://github.com/velox-foundation/velox/blob/main/CONTRIBUTING.md)
 guide and initiate a discussion on Github with the people listed as
 maintainers of that component.
 
