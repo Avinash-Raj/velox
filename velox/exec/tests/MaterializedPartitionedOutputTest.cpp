@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -115,9 +116,23 @@ class RecordingExchangeSink : public ExchangeSink {
 class MaterializedPartitionedOutputTest : public OperatorTestBase {
  protected:
   struct RunResult {
-    std::shared_ptr<Task> task;
+    TaskPtr task;
     std::shared_ptr<RecordingSinkState> sink;
   };
+
+  // Creates a task that runs 'plan' with 'queryCtx'.
+  static TaskPtr makeTask(
+      const std::string& taskId,
+      core::PlanNodePtr plan,
+      std::shared_ptr<core::QueryCtx> queryCtx) {
+    return Task::create(
+        taskId,
+        core::PlanFragment{std::move(plan)},
+        0,
+        std::move(queryCtx),
+        Task::ExecutionMode::kParallel,
+        Consumer{});
+  }
 
   RunResult runPlan(
       core::PlanNodePtr plan,
@@ -127,8 +142,12 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
       bool expectFailure = false) {
     auto sink = std::make_shared<RecordingSinkState>(numPartitions, failFinish);
     auto manager = std::make_shared<MaterializedOutputBufferManager>(
-        [sink](const std::string&, const std::string&, memory::MemoryPool*)
-            -> std::shared_ptr<ExchangeSink> {
+        [sink](
+            const core::PartitionedOutputNode&,
+            int32_t,
+            const std::string&,
+            const std::string&,
+            memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
           return std::make_shared<RecordingExchangeSink>(sink);
         },
         64L << 20);
@@ -137,13 +156,10 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
 
     auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
     queryCtx->setRegistry(OutputTransportRegistry::kRegistryKey, registry);
-    auto task = Task::create(
+    auto task = makeTask(
         fmt::format("materialized-output-test-{}", nextTaskId_++),
-        core::PlanFragment{std::move(plan)},
-        0,
-        std::move(queryCtx),
-        Task::ExecutionMode::kParallel,
-        Consumer{});
+        std::move(plan),
+        std::move(queryCtx));
     task->start(numDrivers);
     if (expectFailure) {
       EXPECT_TRUE(TaskMonitor::waitForFailure(*task, 10'000'000));
@@ -161,16 +177,14 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
     const std::vector<std::string> keys = numPartitions == 1
         ? std::vector<std::string>{}
         : std::vector<std::string>{"c0"};
-    auto plan = PlanBuilder()
-                    .values(data, true)
-                    .partitionedOutput(
-                        keys,
-                        numPartitions,
-                        replicateNullsAndAny,
-                        {},
-                        "CompactRow",
-                        std::string(kTransport))
-                    .planNode();
+    auto plan =
+        PlanBuilder()
+            .setShuffleOptions(
+                {.transportKind = std::string(kTransport),
+                 .serdeKind = "CompactRow"})
+            .values(data, true)
+            .partitionedOutput(keys, numPartitions, replicateNullsAndAny)
+            .planNode();
     return runPlan(std::move(plan), numPartitions, numDrivers);
   }
 
@@ -214,27 +228,33 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
   auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 4})});
   auto sinkState = std::make_shared<RecordingSinkState>(4);
   auto manager = std::make_shared<MaterializedOutputBufferManager>(
-      [sinkState](const std::string&, const std::string&, memory::MemoryPool*)
-          -> std::shared_ptr<ExchangeSink> {
+      [sinkState](
+          const core::PartitionedOutputNode&,
+          int32_t,
+          const std::string&,
+          const std::string&,
+          memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
         return std::make_shared<RecordingExchangeSink>(sinkState);
       },
       64L << 20);
-  auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
-  auto plan =
-      PlanBuilder()
-          .values({data})
-          .partitionedOutput(
-              {"c0"}, 4, false, {}, "CompactRow", std::string(kTransport))
-          .planNode();
-  auto task = Task::create(
+
+  auto plan = PlanBuilder()
+                  .setShuffleOptions(
+                      {.transportKind = std::string(kTransport),
+                       .serdeKind = "CompactRow"})
+                  .values({data})
+                  .partitionedOutput({"c0"}, 4, false)
+                  .planNode();
+  auto task = makeTask(
       "materialized-output-description-test",
-      core::PlanFragment{std::move(plan)},
-      0,
-      std::move(queryCtx),
-      Task::ExecutionMode::kParallel,
-      Consumer{});
+      std::move(plan),
+      core::QueryCtx::create(driverExecutor_.get()));
   manager->initializeTask(
-      task, core::PartitionedOutputNode::Kind::kPartitioned, 4, 2);
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      4,
+      2,
+      /*transportOptions=*/"");
 
   const auto outputBufferDescription = manager->toString(task->taskId());
 
@@ -266,6 +286,68 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
       std::string::npos);
 
   manager->removeTask(task->taskId());
+}
+
+TEST_F(MaterializedPartitionedOutputTest, removeOutputs) {
+  auto manager = std::make_shared<MaterializedOutputBufferManager>(
+      [](const core::PartitionedOutputNode&,
+         int32_t numPartitions,
+         const std::string&,
+         const std::string&,
+         memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
+        return std::make_shared<RecordingExchangeSink>(
+            std::make_shared<RecordingSinkState>(numPartitions));
+      },
+      64L << 20);
+  auto plan = PlanBuilder()
+                  .setShuffleOptions(
+                      {.transportKind = std::string(kTransport),
+                       .serdeKind = "CompactRow"})
+                  .values({makeRowVector({makeFlatVector<int32_t>({1, 2})})})
+                  .partitionedOutput({"c0"}, 2, false)
+                  .planNode();
+  // Creates a task whose output commits two partitions.
+  const auto commitTask = [&](const std::string& taskId) {
+    auto task =
+        makeTask(taskId, plan, core::QueryCtx::create(driverExecutor_.get()));
+    manager->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        2,
+        1,
+        /*transportOptions=*/"");
+    manager->buffer(taskId)->noMoreDrivers();
+    EXPECT_THAT(
+        manager->outputLocations(taskId).value(),
+        testing::UnorderedElementsAre(
+            testing::Pair(0, "partition:0"), testing::Pair(1, "partition:1")));
+    return task;
+  };
+
+  const auto committed = [&](const TaskPtr& task) {
+    return manager->outputLocations(task->taskId()).has_value();
+  };
+
+  // Outputs removed after the manager removes the task.
+  {
+    auto task = commitTask("removed-after-task");
+    manager->removeTask(task->taskId());
+    EXPECT_TRUE(committed(task));
+
+    manager->removeOutputs(task->taskId());
+    EXPECT_FALSE(committed(task));
+  }
+
+  // Outputs removed before the manager removes the task, as when the task's
+  // completion is reported first.
+  {
+    auto task = commitTask("removed-before-task");
+    manager->removeOutputs(task->taskId());
+    EXPECT_FALSE(committed(task));
+
+    manager->removeTask(task->taskId());
+    EXPECT_FALSE(committed(task));
+  }
 }
 
 TEST_F(MaterializedPartitionedOutputTest, largeDataEndToEnd) {
@@ -392,8 +474,8 @@ TEST_F(MaterializedPartitionedOutputTest, zeroColumnOutput) {
       std::make_shared<HashPartitionFunctionSpec>(
           sourceType, std::vector<column_index_t>{0}),
       ROW({}, {}),
-      "CompactRow",
-      std::string(kTransport),
+      core::ShuffleOptions{
+          .transportKind = std::string(kTransport), .serdeKind = "CompactRow"},
       std::move(source));
 
   auto result = runPlan(std::move(plan), 4);
@@ -455,9 +537,11 @@ TEST_F(MaterializedPartitionedOutputTest, propagatesSinkFinishFailure) {
       makeFlatVector<std::string>({"a", "b", "c"}),
   });
   auto plan = PlanBuilder()
+                  .setShuffleOptions(
+                      {.transportKind = std::string(kTransport),
+                       .serdeKind = "CompactRow"})
                   .values({data})
-                  .partitionedOutput(
-                      {"c0"}, 4, {}, "CompactRow", std::string(kTransport))
+                  .partitionedOutput({"c0"}, 4)
                   .planNode();
 
   auto result = runPlan(

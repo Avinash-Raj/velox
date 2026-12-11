@@ -43,6 +43,10 @@ struct CursorParameters {
   /// Optional, created if not present.
   std::shared_ptr<core::QueryCtx> queryCtx{nullptr};
 
+  /// Prefix of the id of the task the cursor creates. The id is
+  /// "<taskIdPrefix>_<N>", where N is unique in the process.
+  std::string taskIdPrefix{"test_cursor"};
+
   uint64_t bufferedBytes{512 * 1024};
 
   /// An optional memory pool to be used to allocate vectors returned by the
@@ -83,6 +87,10 @@ struct CursorParameters {
   /// Per-task unique id used by AssignUniqueId operators. See
   /// core::PlanFragment::taskUniqueId.
   std::optional<int32_t> taskUniqueId{};
+
+  /// The task's output transport options. See
+  /// core::PlanFragment::outputTransportOptions.
+  std::string outputTransportOptions{};
 
   /// Hooks for a plan containing a FixedPointNode, passed to Task::create. The
   /// task copies them, so they need to outlive only the cursor's construction.

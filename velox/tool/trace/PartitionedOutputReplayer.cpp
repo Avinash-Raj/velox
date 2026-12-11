@@ -173,8 +173,9 @@ core::PlanNodePtr PartitionedOutputReplayer::createPlanNode(
       originalNode->isReplicateNullsAndAny(),
       originalNode->partitionFunctionSpecPtr(),
       originalNode->outputType(),
-      serdeKind_,
-      originalNode->transportKind(),
+      core::ShuffleOptions{
+          .transportKind = originalNode->transportKind(),
+          .serdeKind = serdeKind_},
       source);
 }
 

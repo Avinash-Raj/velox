@@ -255,7 +255,7 @@ class TaskCursorBase : public TaskCursor {
       const CursorParameters& params,
       const std::shared_ptr<folly::Executor>& executor) {
     static std::atomic<int32_t> cursorId;
-    taskId_ = fmt::format("test_cursor_{}", ++cursorId);
+    taskId_ = fmt::format("{}_{}", params.taskIdPrefix, ++cursorId);
 
     if (params.queryCtx) {
       queryCtx_ = params.queryCtx;
@@ -293,6 +293,7 @@ class TaskCursorBase : public TaskCursor {
         params.numSplitGroups,
         params.groupedExecutionLeafNodeIds};
     planFragment_.taskUniqueId = params.taskUniqueId;
+    planFragment_.outputTransportOptions = params.outputTransportOptions;
     beforeTaskStart_ = params.beforeTaskStart;
 
     if (!params.spillDirectory.empty()) {

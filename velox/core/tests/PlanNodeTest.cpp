@@ -533,8 +533,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
         true, // replicateNullsAndAny
         nullptr, // partitionFunctionSpec
         rowType_,
-        serdeKind,
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{.serdeKind = serdeKind},
         source);
     // Attempting to dereference the nullptr should fail.
     ASSERT_EQ(node.partitionFunctionSpecPtr(), nullptr);
@@ -553,8 +552,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
         true, // replicateNullsAndAny
         partitionFunctionSpec,
         rowType_,
-        serdeKind,
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{.serdeKind = serdeKind},
         source);
     // We should be able to dereference the partition function spec.
     ASSERT_EQ(node.partitionFunctionSpecPtr(), partitionFunctionSpec);
@@ -573,8 +571,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           partitionFunctionSpec,
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "");
 
@@ -589,8 +586,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           partitionFunctionSpec,
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "Non-empty partitioning keys require more than one partition");
 
@@ -605,8 +601,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           nullptr, // partitionFunctionSpec
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "Partition function spec must be specified when the number of destinations is more than 1.");
 
@@ -621,8 +616,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           partitionFunctionSpec,
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "partitioning doesn't allow for partitioning keys");
 }
