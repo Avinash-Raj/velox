@@ -3644,13 +3644,23 @@ TEST_F(CudfPrestoCastTest, castTemporalToVarchar) {
   for (const int32_t day :
        {2'146'764'180, std::numeric_limits<int32_t>::max()}) {
     SCOPED_TRACE(day);
+    const auto input =
+        makeRowVector({makeFlatVector<int32_t>({day, 0}, DATE())});
     VELOX_ASSERT_UNSUPPORTED_THROW(
         evaluate(
-            makeTypedExpr("cast(c0 as varchar)", ROW("c0", DATE())),
-            makeRowVector({makeFlatVector<int32_t>({day, 0}, DATE())})),
+            makeTypedExpr("cast(c0 as varchar)", ROW("c0", DATE())), input),
         "Cast to VARCHAR of a DATE before day -2147483648 or after day "
         "2146764179 of 1970-01-01 is not supported on the GPU "
         "(https://github.com/facebookincubator/velox/issues/19785)");
+    // An if whose condition excludes the day hands the cast that row as null,
+    // so the batch succeeds as on the CPU.
+    for (const auto* expr :
+         {"if(c0 < cast('9999-12-31' as date), cast(c0 as varchar), 'far')",
+          "if(c0 < cast('9999-12-31' as date), try_cast(c0 as varchar), "
+          "'far')"}) {
+      SCOPED_TRACE(expr);
+      assertExpressionMatchesCpu(expr, input, ROW("c0", DATE()));
+    }
   }
 
   // A DATE prints the same under legacy_cast and under a session time zone.

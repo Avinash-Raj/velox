@@ -3442,7 +3442,12 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       },
       /*overwrite=*/true,
       /*canEvaluate=*/nullptr,
-      isFailingCastFromVarchar);
+      [](const core::TypedExprPtr& expr) {
+        return isFailingCastFromVarchar(expr) ||
+            (expr->isCastKind() && !expr->inputs().empty() &&
+             isTemporalToVarcharCastEnabled(
+                 expr->inputs()[0]->type(), expr->type()));
+      });
 
   //
   // regular binary operators
