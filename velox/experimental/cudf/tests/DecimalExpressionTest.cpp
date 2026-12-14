@@ -1371,6 +1371,68 @@ TEST_F(CudfDecimalTest, decimalDivideByZeroGuardedByConjunct) {
   }
 }
 
+// Overflow fails the batch the same way division by zero does. Row 0's
+// 1e19 * 1e19 needs 39 digits, but its false g keeps it from the multiply, as
+// on Velox CPU.
+TEST_F(CudfDecimalTest, decimalMultiplyOverflowGuarded) {
+  std::vector<RowVectorPtr> vectors = {makeRowVector(
+      {"g", "a", "b"},
+      {
+          makeFlatVector<bool>({false, true}),
+          makeFlatVector<int128_t>(
+              {DecimalUtil::kPowersOfTen[19], 2}, DECIMAL(38, 0)),
+          makeFlatVector<int128_t>(
+              {DecimalUtil::kPowersOfTen[19], 3}, DECIMAL(38, 0)),
+      })};
+
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project(
+              {"g AND a * b > b AS guarded",
+               "NOT g OR a * b > b AS guardedOr",
+               "if(g, a * b, b) AS conditional"})
+          .planNode());
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .filter("a * b > b AND g")
+          .planNode());
+}
+
+// TODO(#19677): A null-filling call under a fail-fast one undoes the masking.
+// Row 0's false flag decides the AND, so r and c reach the divide as null,
+// coalesce turns both into 0.00, and the divide fails the batch, where the
+// CPU never divides on that row. Once active rows travel apart from null
+// masks, this should match the CPU.
+TEST_F(CudfDecimalTest, decimalDivideOfCoalesceGuardedByConjunct) {
+  std::vector<RowVectorPtr> vectors = {makeRowVector(
+      {"flag", "r", "c"},
+      {
+          makeFlatVector<bool>({false, true}),
+          makeFlatVector<int64_t>({1000, 900}, DECIMAL(5, 2)),
+          makeFlatVector<int64_t>({500, 300}, DECIMAL(5, 2)),
+      })};
+  const std::string zero = "CAST('0.00' AS DECIMAL(5, 2))";
+  const auto plan =
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project(
+              {"flag AND coalesce(r, " + zero + ") / coalesce(c, " + zero +
+               ") > CAST('1.50' AS DECIMAL(7, 2)) AS guarded"})
+          .planNode();
+
+  unregisterCudf();
+  facebook::velox::test::assertEqualVectors(
+      makeRowVector({"guarded"}, {makeFlatVector<bool>({false, true})}),
+      facebook::velox::exec::test::AssertQueryBuilder(plan).copyResults(
+          pool()));
+  registerCudf();
+  VELOX_ASSERT_USER_THROW(
+      facebook::velox::exec::test::AssertQueryBuilder(plan).copyResults(pool()),
+      "Division by zero");
+}
+
 // A field reference reads a ROW field with the field's own null mask, so the
 // rows a guard decides must be hidden in each field, not only in the ROW. Row
 // 0 has a zero divisor and row 2 a null one. `q` has no nulls, so it takes the

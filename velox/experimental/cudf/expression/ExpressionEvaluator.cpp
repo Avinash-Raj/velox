@@ -3888,9 +3888,9 @@ RowMask makeRowMaskExcept(
   return {std::move(mask), unsetCount};
 }
 
-/// Rows where copy_if_else takes the branch chosen by \p takeWhenTrue. It
-/// selects `(valid(i) and condition[i]) ? then : else`, so a null condition row
-/// belongs to the else branch alone.
+// Rows where copy_if_else takes the branch chosen by 'takeWhenTrue'. It
+// selects `(valid(i) and condition[i]) ? then : else`, so a null condition row
+// belongs to the else branch alone.
 RowMask makeBranchRowMask(
     const cudf::column_view& condition,
     bool takeWhenTrue,

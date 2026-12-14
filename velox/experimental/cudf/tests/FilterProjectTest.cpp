@@ -1366,10 +1366,10 @@ TEST_F(CudfFilterProjectTest, dateAddDateNullDateSkipsValueRangeCheck) {
   assertProjectMatchesVelox(vectors, projections);
 }
 
-// Array subscript, date_add, date plus interval and from_unixtime fail the
-// whole batch on a bad row. Rows 1 and 3 hold one, and the guard of each
-// decides them, so as on Velox CPU they must not reach the kernel, whether the
-// guard is written before or after it.
+// Array subscript, date_add, date plus interval, from_unixtime and LIKE over a
+// pattern column with an invalid escape fail the whole batch on one bad row.
+// An AND or OR guard, written before or after the kernel, decides the rows
+// that hold a bad value, so they never reach it and the GPU matches Velox CPU.
 TEST_F(CudfFilterProjectTest, failFastKernelGuardedByConjunct) {
   auto data = makeRowVector(
       {"event_id",
@@ -1379,7 +1379,9 @@ TEST_F(CudfFilterProjectTest, failFastKernelGuardedByConjunct) {
        "whole_days",
        "interval_val",
        "seconds",
-       "idx"},
+       "idx",
+       "s",
+       "p"},
       {makeFlatVector<int64_t>({0, 1, 2, 3}),
        makeArrayVector<int64_t>({{1, 2, 3}, {1}, {4, 5, -6}, {}}),
        makeFlatVector<int32_t>(
@@ -1398,7 +1400,9 @@ TEST_F(CudfFilterProjectTest, failFastKernelGuardedByConjunct) {
            {kMillisInDay, kMillisInHour, -2 * kMillisInDay, kMillisInHour},
            INTERVAL_DAY_TIME()),
        makeFlatVector<double>({0.0, 1e300, 5.0, -1e300}),
-       makeFlatVector<int64_t>({1, 0, -1, 5})});
+       makeFlatVector<int64_t>({1, 0, -1, 5}),
+       makeFlatVector<std::string>({"abc", "a", "%b", "x"}),
+       makeFlatVector<std::string>({"a%", "#a", "#%b", "x#"})});
   std::vector<RowVectorPtr> vectors{data};
 
   // A false guard decides AND, and a true one decides OR.
@@ -1418,7 +1422,9 @@ TEST_F(CudfFilterProjectTest, failFastKernelGuardedByConjunct) {
            {"amount BETWEEN -10 AND 10", "AND", dateAdd},
            {"amount NOT BETWEEN -10 AND 10", "OR", dateAdd},
            {"whole_days", "AND", plusInterval},
-           {"NOT whole_days", "OR", plusInterval}}) {
+           {"NOT whole_days", "OR", plusInterval},
+           {"whole_days", "AND", "like(s, p, '#')"},
+           {"NOT whole_days", "OR", "like(s, p, '#')"}}) {
     for (const auto& condition :
          {fmt::format("{} {} {}", guard, op, failing),
           fmt::format("{} {} {}", failing, op, guard)}) {

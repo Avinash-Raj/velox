@@ -122,7 +122,7 @@ inline bool alwaysFailsOnInvalidRow(const core::TypedExprPtr& /*expr*/) {
 struct CudfFunctionSpec {
   CudfFunctionFactory factory;
   std::vector<exec::FunctionSignaturePtr> signatures;
-  // If set, this must return true before the factory is selected.
+  /// If set, this must return true before the factory is selected.
   CudfCanEvaluate canEvaluate;
   /// If unset, the kernel never fails the batch over a single row.
   CudfFailsOnInvalidRow failsOnInvalidRow;
@@ -300,6 +300,7 @@ class ConditionalExpression : public CudfExpression {
 /// The evaluator for a special form, a call that, like Velox CPU's ConjunctExpr
 /// and SwitchExpr, evaluates some operands only on some rows.
 struct CudfSpecialFormSpec {
+  /// Builds the evaluator for a call that 'canEvaluate' accepts, if set.
   CudfExpressionEvaluatorCreate create;
   /// If set, this must return true before 'create' is used.
   CudfExpressionEvaluatorCanEvaluate canEvaluate;
