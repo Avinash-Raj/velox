@@ -1129,11 +1129,8 @@ struct TranslateFunction {
       if (it == asciiDictionary_->end()) {
         std::memcpy(result.data() + i, &inputChar, 1);
         ++i;
-      } else {
-        if (it->second != '\0') {
-          std::memcpy(result.data() + i, &(it->second), 1);
-          ++i;
-        }
+      } else if (it->second.has_value()) {
+        result.data()[i++] = it->second.value();
       }
     }
     result.resize(i);
@@ -1173,10 +1170,10 @@ struct TranslateFunction {
     return dictionary;
   }
 
-  folly::F14FastMap<char, char> buildAsciiDictionary(
+  folly::F14FastMap<char, std::optional<char>> buildAsciiDictionary(
       const arg_type<Varchar>& match,
       const arg_type<Varchar>& replace) {
-    folly::F14FastMap<char, char> dictionary;
+    folly::F14FastMap<char, std::optional<char>> dictionary;
     int i = 0;
     for (; i < std::min(match.size(), replace.size()); i++) {
       char matchChar = *(match.data() + i);
@@ -1186,13 +1183,13 @@ struct TranslateFunction {
     }
     for (; i < match.size(); i++) {
       char matchChar = *(match.data() + i);
-      dictionary.emplace(matchChar, '\0');
+      dictionary.emplace(matchChar, std::nullopt);
     }
     return dictionary;
   }
 
   std::optional<folly::F14FastMap<std::string, std::string>> unicodeDictionary_;
-  std::optional<folly::F14FastMap<char, char>> asciiDictionary_;
+  std::optional<folly::F14FastMap<char, std::optional<char>>> asciiDictionary_;
 
   bool isConstantDictionary_ = false;
 };
@@ -1215,8 +1212,8 @@ struct ConvFunction {
     }
     // Consistent with spark, only supports fromBase belonging to [2, 36]
     // and toBase belonging to [2, 36] or [-36, -2].
-    if (fromBase < kMinBase || fromBase > kMaxBase ||
-        std::abs(toBase) < kMinBase || std::abs(toBase) > kMaxBase) {
+    if (fromBase < kMinBase || fromBase > kMaxBase || toBase < -kMaxBase ||
+        toBase > kMaxBase || (toBase > -kMinBase && toBase < kMinBase)) {
       return false;
     }
     return true;
@@ -1272,7 +1269,11 @@ struct ConvFunction {
       uint64_t unsignedInput,
       bool isNegativeInput) {
     if (isNegativeInput) {
-      return (uint64_t)(-std::abs((int64_t)unsignedInput));
+      if (unsignedInput >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return kMaxUnsignedInt64_;
+      }
+      return uint64_t{0} - unsignedInput;
     }
     return unsignedInput;
   }

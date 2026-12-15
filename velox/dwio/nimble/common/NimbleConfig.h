@@ -47,6 +47,13 @@ class Config : public velox::config::ConfigBase {
   static Entry<bool> ENABLE_DEFAULT_ENCODING_EXECUTOR;
   static Entry<bool> ENABLE_STREAM_DEDUPLICATION;
   static Entry<bool> DISABLE_SHARED_STRING_BUFFERS;
+
+  /// Configures writer candidates through alpha.encodingselection.read.factors,
+  /// in "<Encoding>=<factor>;..." format. An explicit list replaces the
+  /// defaults; ENCODING_SELECTION_CONFIG with read_factors takes precedence.
+  /// The compiled default includes FSST at factor 1.0 for eligible string
+  /// streams. Omitting FSST from an explicit list disables automatic FSST
+  /// selection.
   static Entry<const std::vector<std::pair<EncodingType, float>>>
       MANUAL_ENCODING_SELECTION_READ_FACTORS;
   static Entry<float> ENCODING_SELECTION_COMPRESSION_ACCEPT_RATIO;
@@ -81,6 +88,11 @@ class Config : public velox::config::ConfigBase {
   // Selects the enabled chunk stats representation; defaults to "v2".
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<std::string> CHUNK_STATS_VERSION;
+  /// Limits the length in bytes of string or binary values kept as chunk
+  /// bounds. A chunk whose minimum or maximum is longer stores no bounds, so
+  /// filters cannot skip it. Defaults to 64.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<uint32_t> CHUNK_STATS_MAX_STRING_SIZE;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_LOW_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_TARGET_STRIPE_STORAGE_SIZE;
