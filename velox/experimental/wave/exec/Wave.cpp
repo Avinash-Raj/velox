@@ -607,7 +607,8 @@ void WaveStream::ensureVector(
   VELOX_CHECK_NOT_NULL(vector);
   bool nullable = isNullable(op);
   vector->resize(numRows < 0 ? numRows_ : numRows, nullable);
-  if (!op.inputs.empty() && (op.type->isArray() || op.type->isMap())) {
+  if ((!op.inputs.empty() || op.childOverrides) &&
+      (op.type->isArray() || op.type->isMap())) {
     vector->ensureOverrides();
   }
   if (!op.inputs.empty() && op.type->isRow()) {
@@ -984,7 +985,7 @@ LaunchControl* WaveStream::prepareProgramLaunch(
     // Memory is already set to all 0.
     for (auto i = 0; i < inputBlocksPerExe; ++i) {
       status[i].numRows =
-          i == inputBlocksPerExe - 1 ? inputRows % kBlockSize : kBlockSize;
+          std::min<int32_t>(kBlockSize, numRows_ - i * kBlockSize);
     }
   } else if (!inputControl) {
     // No input control and retry. the statuses are as left by the previous try.

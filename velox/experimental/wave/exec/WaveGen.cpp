@@ -30,6 +30,13 @@ DEFINE_int32(
     "A variable length function gives up on a row with more elements (bytes "
     "for strings) and leaves it to a parallel kernel");
 
+DEFINE_bool(
+    wave_check_launches,
+    false,
+    "Waits for each launch of a generated kernel and reports a device error "
+    "with the kernel, its launch parameters and its source. Without this a "
+    "device fault is reported by a later wait that does not tell the kernel");
+
 namespace facebook::velox::wave {
 
 thread_local int32_t CompileState::pipelineIdx_;
@@ -1328,7 +1335,7 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
   if (op.inRegister) {
     if (op.notNull) {
       declareNamed(fmt::format("bool flag{};\n", ord));
-      generated_ << fmt::format("flag{} = r{}", ord, ord);
+      generated_ << fmt::format("flag{} = r{};\n", ord, ord);
     } else {
       declareNamed(fmt::format("bool flag{};\n", ord));
       generated_ << fmt::format(
@@ -1344,7 +1351,7 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
     if (op.notNull || insideNullPropagating_) {
       declareNamed(fmt::format("bool flag{};\n", ord));
       generated_ << fmt::format(
-          "flag{} = nonNullOperand<bool, {}>(operands, {}, blockBase)",
+          "flag{} = nonNullOperand<bool, {}>(operands, {}, blockBase);\n",
           ord,
           mayWrap,
           ord);
@@ -1368,6 +1375,14 @@ FunctionMetadata CompileState::functionReferenced(const AbstractOperand* op) {
     types.push_back(input->type());
   }
   return functionReferenced(op->expr->name(), types, op->type);
+}
+
+void CompileState::addInlineOnce(
+    const std::string& key,
+    const std::string& text) {
+  if (inlineKeys_.insert(key).second) {
+    inlines_ << text;
+  }
 }
 
 void CompileState::addInclude(const std::string& path) {
@@ -1575,6 +1590,27 @@ std::string AggregateProbe::toString() const {
 }
 
 void AggregateUpdate::generateMain(CompileState& state, int32_t /*syncLabel*/) {
+  if (isSeparate) {
+    makeSeparateUpdate(state, *this);
+  }
+}
+
+void AggregateUpdate::visitStates(
+    std::function<void(AbstractState*)> visitor) const {
+  if (isSeparate) {
+    visitor(probe->state);
+  }
+}
+
+std::unique_ptr<AbstractInstruction> AggregateUpdate::addInstruction(
+    CompileState& state) {
+  if (!isSeparate || !generator->allocates()) {
+    return nullptr;
+  }
+  auto instruction = std::make_unique<AbstractAccumulatorSpace>(
+      state.nextSerial(), probe->state, state.nextContinueLabel());
+  spaceInstruction = instruction.get();
+  return instruction;
 }
 
 void ReadAggregation::generateMain(CompileState& state, int32_t syncLabel) {
@@ -1694,6 +1730,9 @@ ProgramKey CompileState::makeLevelText(
           "if (shared->programIdx == {}) {{\n", branchIdx_);
     }
     generated_ << "if (!shared->isContinue) {\n" << checkLaneStatus();
+    for (auto* step : box.steps) {
+      generated_ << step->freshLaunchCode(*this);
+    }
     // Results of an earlier batch must not look computed on a retry.
     for (auto* step : box.steps) {
       if (step->kind() == StepKind::kOperand) {
@@ -1807,6 +1846,7 @@ ProgramKey CompileState::makeLevelText(
   parallelDefinitions_.clear();
   includeText_ = std::stringstream();
   includes_.clear();
+  inlineKeys_.clear();
   namedDeclares_.clear();
   functions_.clear();
   templateDefinitions_.clear();
@@ -1923,6 +1963,13 @@ std::string CompileState::varlenPreContinueCode(const KernelBox& box) {
   // to retry.
   std::string retry;
   for (auto* step : box.steps) {
+    if (step->kind() == StepKind::kAggregateUpdate &&
+        step->as<AggregateUpdate>().spaceInstruction) {
+      // An allocating accumulator is the only one in its level, so a lane
+      // to retry is one that it turned off.
+      retry = "true";
+      break;
+    }
     if (step->kind() != StepKind::kOperand) {
       continue;
     }
@@ -2022,6 +2069,10 @@ void CompileState::makeLevelKernel(std::vector<KernelBox>& level) {
       operands_,
       std::move(states),
       std::move(kernel));
+  if (FLAGS_wave_check_launches) {
+    program->setKernelSource(
+        spec.entryPoints.empty() ? "" : spec.entryPoints[0], spec.code);
+  }
   for (auto& pair : firstBox.kernelEntryPoints_) {
     program->addEntryPointForSerial(pair.first, pair.second);
   }

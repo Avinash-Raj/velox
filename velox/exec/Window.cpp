@@ -99,6 +99,7 @@ Window::Window(
           &stats_,
           spillStats_.get());
     }
+    windowBuild_->setCancellationToken(driverCtx->task->getCancellationToken());
   }
 }
 
@@ -499,7 +500,6 @@ void Window::updateFrameBounds(
       } else {
         currentPartition_->computeKRangeFrameBounds(
             isStartBound,
-            true,
             frameArg.value().index,
             startRow,
             numRows,
@@ -516,7 +516,6 @@ void Window::updateFrameBounds(
       } else {
         currentPartition_->computeKRangeFrameBounds(
             isStartBound,
-            false,
             frameArg.value().index,
             startRow,
             numRows,

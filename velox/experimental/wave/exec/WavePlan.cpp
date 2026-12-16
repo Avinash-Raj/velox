@@ -51,6 +51,22 @@ DEFINE_int32(
     wave_assumed_string_bytes,
     24,
     "Assumed number of bytes of a string for costing");
+DEFINE_int32(
+    wave_agg_split_min_accumulators,
+    8,
+    "Minimum number of accumulators of a group by for updating them in a "
+    "kernel after the group lookup, with accumulators on different thread "
+    "blocks");
+DEFINE_int32(
+    wave_accumulators_per_box,
+    1,
+    "Number of accumulators updated by one kernel box when the updates of a "
+    "group by are in their own kernel");
+DEFINE_bool(
+    wave_join_filter_kernel,
+    false,
+    "Run every hash join filter in its own kernel, as filters that cannot be "
+    "inlined");
 
 namespace facebook::velox::wave {
 
@@ -109,6 +125,9 @@ void AggregateProbe::visitReferences(
 
 void AggregateUpdate::visitReferences(
     std::function<void(AbstractOperand*)> visitor) const {
+  if (isSeparate) {
+    visitor(rows);
+  }
   for (auto& arg : args) {
     visitor(arg);
   }
@@ -723,6 +742,103 @@ Segment& CompileState::addSegment(
   return last;
 }
 
+namespace {
+// A join filter that costs more, or has a retriable call, runs in its own
+// kernel.
+constexpr int32_t kMaxInlineJoinFilterCost = 20;
+
+// True if 'op' or an operand under it is a retriable call.
+bool anyRetriable(const AbstractOperand* op) {
+  if (op->retriable) {
+    return true;
+  }
+  for (auto* input : op->inputs) {
+    if (anyRetriable(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Other join types run on CPU, both build and probe.
+bool isSupportedJoinType(core::JoinType joinType) {
+  return joinType == core::JoinType::kInner ||
+      joinType == core::JoinType::kLeft;
+}
+
+// Wave does not apply masks, DISTINCT or ORDER BY of aggregates. An
+// aggregation with any of them runs on CPU.
+bool isSupportedAggregation(const core::AggregationNode& node) {
+  return std::none_of(
+      node.aggregates().begin(),
+      node.aggregates().end(),
+      [](const core::AggregationNode::Aggregate& aggregate) {
+        return aggregate.mask != nullptr || aggregate.distinct ||
+            !aggregate.sortingKeys.empty();
+      });
+}
+
+} // namespace
+
+void CompileState::placeDecoupledJoinFilter(
+    PipelineCandidate& candidate,
+    JoinExpand& expand) {
+  // Probe, filter and result are in consecutive kernels. A continue starts
+  // the filter kernel, which may also be retried for its own calls, so only
+  // the load and expressions are in it.
+  candidate.flags(expand.hits).needStore = true;
+  newKernel(candidate);
+  auto* load = expand.filterLoad;
+  for (auto* column : load->columns) {
+    candidate.flags(column).definedIn = CodePosition(
+        candidate.steps.size() - 1,
+        candidate.boxIdx,
+        candidate.currentBox->steps.size());
+  }
+  candidate.currentBox->steps.push_back(load);
+  placeExpr(candidate, expand.filter, false);
+  candidate.flags(expand.filter).needStore = true;
+  newKernel(candidate);
+  candidate.currentBox->steps.push_back(&expand);
+}
+
+void CompileState::planJoinFilter(const Expr& filter, JoinExpand& expand) {
+  auto& tableType = expand.tableType;
+  auto* load = makeStep<JoinFilterLoad>();
+  load->scope = std::make_unique<Scope>(&topScope_);
+  load->hits = expand.hits;
+  load->numKeys = expand.numKeys;
+  load->nullableKeys = expand.nullableKeys;
+  load->id = expand.id;
+  for (auto* field : filter.distinctFields()) {
+    auto& name = field->field();
+    auto channel = tableType->getChildIdxIfExists(name);
+    if (!channel.has_value()) {
+      continue;
+    }
+    auto* column = newOperand(tableType->childAt(channel.value()), name);
+    load->scope->operandMap[Value(toSubfield(name))] = column;
+    load->columns.push_back(column);
+    load->tableChannels.push_back(static_cast<int32_t>(channel.value()));
+    if (channel.value() >= expand.numKeys) {
+      const auto rowChannel = channel.value() - expand.numKeys;
+      VELOX_CHECK_LT(rowChannel, expand.rowColumns.size());
+      auto& rowColumn = expand.rowColumns[rowChannel];
+      if (!rowColumn) {
+        rowColumn = column;
+      }
+    }
+  }
+  expand.filter = exprToOperand(filter, load->scope.get());
+  expand.decoupledFilter = FLAGS_wave_join_filter_kernel ||
+      anyRetriable(expand.filter) ||
+      expand.filter->costWithChildren >= kMaxInlineJoinFilterCost;
+  if (!load->columns.empty() || expand.decoupledFilter) {
+    load->expand = &expand;
+    expand.filterLoad = load;
+  }
+}
+
 void CompileState::tryFilter(const Expr& expr, const RowTypePtr& outputType) {
   auto& last = addSegment(BoundaryType::kExpr, nullptr, nullptr);
   last.topLevelDefined.push_back(exprToOperand(expr, &topScope_));
@@ -841,6 +957,9 @@ bool CompileState::tryPlanOperator(
   } else if (name == "HashBuild") {
     auto* node = inputPlanNode<core::HashJoinNode>(nodeIndex);
     VELOX_CHECK_NOT_NULL(node);
+    if (!isSupportedJoinType(node->joinType())) {
+      return false;
+    }
     addSegment(BoundaryType::kHashBuild, node, node->outputType());
     auto step = makeStep<JoinBuild>();
     auto* state = newState(StateKind::kHashBuild, node->id(), "");
@@ -870,6 +989,9 @@ bool CompileState::tryPlanOperator(
     auto* node = dynamic_cast<const core::HashJoinNode*>(
         driverFactory_.planNodes[nodeIndex].get());
     VELOX_CHECK_NOT_NULL(node);
+    if (!isSupportedJoinType(node->joinType())) {
+      return false;
+    }
     addSegment(BoundaryType::kJoin, node, node->outputType());
     auto step = makeStep<JoinProbe>();
     auto* state = newState(StateKind::kHashBuild, node->id(), "");
@@ -904,18 +1026,37 @@ bool CompileState::tryPlanOperator(
     }
     expand->numKeys = step->keys.size();
     expand->nullableKeys = false;
+    expand->joinType = node->joinType();
+    expand->keys = step->keys;
     expand->continueLabel_ = ++nextContinueLabel_;
-    auto* filter = probe->filterExprSet();
-    if (filter) {
-      expand->filter = exprToOperand(*filter->exprs()[0], &topScope_);
-    }
     expand->hits = step->hits;
+    auto& tableType = expand->tableType;
+    expand->rowColumns.resize(tableType->size() - expand->numKeys, nullptr);
+    for (auto i = 0; i < expand->tableChannels.size(); ++i) {
+      auto channel = expand->tableChannels[i];
+      if (channel >= expand->numKeys) {
+        expand->rowColumns[channel - expand->numKeys] = expand->dependent[i];
+      }
+    }
+    if (auto* filterSet = probe->filterExprSet()) {
+      planJoinFilter(*filterSet->exprs()[0], *expand);
+    }
+    for (auto i = 0; i < expand->rowColumns.size(); ++i) {
+      if (!expand->rowColumns[i]) {
+        auto channel = expand->numKeys + i;
+        expand->rowColumns[i] =
+            newOperand(tableType->childAt(channel), tableType->nameOf(channel));
+      }
+    }
     expand->indices = newOperand(INTEGER(), "join_rows");
     expand->indices->notNull = true;
   } else if (name == "Aggregation") {
     auto* node = dynamic_cast<const core::AggregationNode*>(
         driverFactory_.planNodes[nodeIndex].get());
     VELOX_CHECK_NOT_NULL(node);
+    if (!isSupportedAggregation(*node)) {
+      return false;
+    }
     addSegment(BoundaryType::kAggregation, node, nullptr);
     auto step = makeStep<AggregateProbe>();
     auto* state = newState(StateKind::kGroupBy, node->id(), "");
@@ -923,6 +1064,7 @@ bool CompileState::tryPlanOperator(
     step->state = state;
     step->id = ++aggCounter_;
     step->rows = newOperand(BIGINT(), "rows");
+    step->rows->notNull = true;
     step->continueLabelN = ++nextContinueLabel_;
     std::vector<AbstractOperand*> aggResults;
     for (auto& key : node->groupingKeys()) {
@@ -954,6 +1096,7 @@ bool CompileState::tryPlanOperator(
       func->name = agg.call->name();
       func->accumulatorIdx = i;
       func->rows = step->rows;
+      func->probe = step;
       func->signature = agg.rawInputTypes;
       func->generator = aggregateRegistry().getGenerator(*func);
       func->args = std::move(args);
@@ -974,8 +1117,10 @@ bool CompileState::tryPlanOperator(
     }
     read->funcs = std::move(allUpdates);
     for (auto i = 0; i < read->funcs.size(); ++i) {
-      const_cast<AggregateUpdate*>(read->funcs[i])->result = fieldToOperand(
+      auto* func = const_cast<AggregateUpdate*>(read->funcs[i]);
+      func->result = fieldToOperand(
           *toSubfield(output->nameOf(i + read->keys.size())), &topScope_);
+      func->result->childOverrides = func->generator->allocates();
     }
     segments_.back().steps.push_back(read);
   } else {
@@ -1142,9 +1287,10 @@ bool shouldDelay(const AbstractOperand* op, const OperandFlags& flags) {
 namespace {
 bool isExpressionStep(const KernelStep* step) {
   auto kind = step->kind();
+  // A JoinFilterLoad only loads, so running it again is idempotent.
   return kind == StepKind::kOperand || kind == StepKind::kNullCheck ||
       kind == StepKind::kEndNullCheck || kind == StepKind::kTryBegin ||
-      kind == StepKind::kSwitch;
+      kind == StepKind::kSwitch || kind == StepKind::kJoinFilterLoad;
 }
 
 bool boxIsPure(const KernelBox& box) {
@@ -1637,41 +1783,111 @@ void CompileState::recordCandidate(
   candidates_.push_back(std::move(candidate));
 }
 
+namespace {
+// True if the accumulators of 'probe' are updated in a kernel after the group
+// lookup. An accumulator that allocates can run out of space independently
+// of the hash table, so it is retried without redoing the lookup.
+bool hasSeparateUpdates(const AggregateProbe& probe) {
+  if (probe.keys.empty()) {
+    return false;
+  }
+  for (auto* update : probe.updates) {
+    if (update->generator->allocates()) {
+      return true;
+    }
+  }
+  return probe.updates.size() >= FLAGS_wave_agg_split_min_accumulators;
+}
+} // namespace
+
+void CompileState::placeUpdates(
+    PipelineCandidate& candidate,
+    const std::vector<const AggregateUpdate*>& updates) {
+  for (auto* update : updates) {
+    if (update->condition) {
+      placeExpr(candidate, update->condition, false);
+    }
+    for (auto& arg : update->args) {
+      placeExpr(candidate, arg, false);
+    }
+    candidate.currentBox->steps.push_back(const_cast<AggregateUpdate*>(update));
+  }
+}
+
+void CompileState::placeSeparateUpdates(
+    PipelineCandidate& candidate,
+    AggregateProbe& probe) {
+  candidate.flags(probe.rows).definedIn = CodePosition(
+      candidate.steps.size() - 1,
+      candidate.boxIdx,
+      candidate.currentBox->steps.size() - 1);
+  probe.rows->isStored = true;
+  std::vector<const AggregateUpdate*> atomic;
+  std::vector<const AggregateUpdate*> allocating;
+  for (auto* update : probe.updates) {
+    const_cast<AggregateUpdate*>(update)->isSeparate = true;
+    (update->generator->allocates() ? allocating : atomic).push_back(update);
+  }
+  // The updates that cannot run out of space go in one kernel, a few
+  // accumulators per kernel box.
+  if (!atomic.empty()) {
+    newKernel(candidate);
+    const auto perBox = std::max(1, FLAGS_wave_accumulators_per_box);
+    const auto numBoxes = bits::divRoundUp(atomic.size(), perBox);
+    VELOX_CHECK(!candidate.steps.empty());
+    auto& level = candidate.steps.back();
+    level.resize(numBoxes);
+    for (auto box = 0; box < numBoxes; ++box) {
+      candidate.boxIdx = box;
+      candidate.currentBox = &level[box];
+      const int32_t first = box * perBox;
+      const int32_t last =
+          std::min((box + 1) * perBox, static_cast<int32_t>(atomic.size()));
+      recordReference(candidate, probe.rows);
+      placeUpdates(candidate, {atomic.begin() + first, atomic.begin() + last});
+    }
+  }
+  // An update that allocates retries the lanes that ran out of space. The
+  // lanes have one status for all boxes of a kernel, so each such update is
+  // alone in its kernel.
+  for (auto* update : allocating) {
+    newKernel(candidate);
+    recordReference(candidate, probe.rows);
+    placeUpdates(candidate, {update});
+  }
+}
+
 void CompileState::placeAggregation(
     PipelineCandidate& candidate,
     Segment& segment) {
-  // Sets the inlined updates to be all updates. An alternative is to spread the
-  // updates into the next kernel with different accumulators done on different
-  // TBs.
   for (auto& step : segment.steps) {
-    if (step->kind() == StepKind::kAggregateProbe) {
-      auto& probe = step->as<AggregateProbe>();
-      probe.allUpdatesInlined = true;
-      for (auto& key : probe.keys) {
-        placeExpr(candidate, key, false);
-      }
-      candidate.currentBox->steps.push_back(&probe);
-      auto firstUpdateIdx = candidate.currentBox->steps.size();
-      for (auto& update : probe.updates) {
-        if (update->condition) {
-          placeExpr(candidate, update->condition, false);
-        }
-        for (auto& arg : update->args) {
-          placeExpr(candidate, arg, false);
-        }
-        candidate.currentBox->steps.push_back(
-            const_cast<AggregateUpdate*>(update));
-      }
-      // Move the kernel steps for updates into 'inlinedUpdates' of the probe.
-      probe.inlinedUpdates.insert(
-          probe.inlinedUpdates.end(),
-          candidate.currentBox->steps.begin() + firstUpdateIdx,
-          candidate.currentBox->steps.end());
-      candidate.currentBox->steps.resize(firstUpdateIdx);
+    if (step->kind() != StepKind::kAggregateProbe) {
+      continue;
+    }
+    auto& probe = step->as<AggregateProbe>();
+    for (auto& key : probe.keys) {
+      placeExpr(candidate, key, false);
+    }
+    candidate.currentBox->steps.push_back(&probe);
+    if (hasSeparateUpdates(probe)) {
+      probe.allUpdatesInlined = false;
+      placeSeparateUpdates(candidate, probe);
       break;
     }
+    probe.allUpdatesInlined = true;
+    auto firstUpdateIdx = candidate.currentBox->steps.size();
+    placeUpdates(candidate, probe.updates);
+    // Move the kernel steps for updates into 'inlinedUpdates' of the probe.
+    probe.inlinedUpdates.insert(
+        probe.inlinedUpdates.end(),
+        candidate.currentBox->steps.begin() +
+            static_cast<std::ptrdiff_t>(firstUpdateIdx),
+        candidate.currentBox->steps.end());
+    candidate.currentBox->steps.resize(firstUpdateIdx);
+    break;
   }
 }
+
 bool CompileState::hasSink(int32_t idx) {
   for (auto i = idx; i < segments_.size(); ++i) {
     auto bound = segments_[i].boundary;
@@ -1760,7 +1976,32 @@ void CompileState::planSegment(
       }
       candidate.currentBox->steps.push_back(&probe);
       auto& expand = *probe.expand;
+      if (expand.decoupledFilter) {
+        placeDecoupledJoinFilter(candidate, expand);
+        break;
+      }
+      if (expand.filterLoad) {
+        for (auto* column : expand.filterLoad->columns) {
+          candidate.flags(column).definedIn = CodePosition(
+              candidate.steps.size() - 1,
+              candidate.boxIdx,
+              candidate.currentBox->steps.size());
+        }
+        candidate.currentBox->steps.push_back(expand.filterLoad);
+      }
       if (expand.filter) {
+        // The filter runs again after each continue, which reloads the probe
+        // side values from memory.
+        for (auto* leaf : distinctLeaves(candidate, expand.filter)) {
+          const bool isBuildColumn = expand.filterLoad &&
+              std::find(
+                  expand.filterLoad->columns.begin(),
+                  expand.filterLoad->columns.end(),
+                  leaf) != expand.filterLoad->columns.end();
+          if (!isBuildColumn && !candidate.flags(leaf).definedIn.empty()) {
+            candidate.flags(leaf).needStore = true;
+          }
+        }
         placeExpr(candidate, expand.filter, false);
       }
       candidate.currentBox->steps.push_back(&expand);

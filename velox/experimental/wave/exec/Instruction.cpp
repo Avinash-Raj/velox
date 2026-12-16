@@ -32,6 +32,12 @@ DEFINE_int32(
     "its work (elements times the cost of an element) is at least this, else "
     "a warp unless few rows gave up");
 
+DEFINE_int64(
+    wave_accumulator_arena_bytes,
+    16 << 20,
+    "Minimum size of an installment of space for accumulators that allocate, "
+    "e.g. array_agg");
+
 namespace facebook::velox::wave {
 
 std::string rowTypeString(const Type& type) {
@@ -302,8 +308,9 @@ int32_t makeResultRows(
     uint64_t* bits = reinterpret_cast<uint64_t*>(range.base);
     auto firstRowOffset = range.firstRowOffset;
     uint32_t offset = startRow * rowSize + firstRowOffset;
-    uint32_t limit = range.rowOffset - rowSize;
-    for (; offset <= limit; offset += rowSize, ++startRow) {
+    // A range with no rows has 'rowOffset' at the free row bits, which may be
+    // less than 'rowSize'.
+    for (; offset + rowSize <= range.rowOffset; offset += rowSize, ++startRow) {
       if (bits::isBitSet(bits, startRow)) {
         continue;
       }
@@ -439,10 +446,8 @@ void AbstractHashJoinExpand::reserveState(InstructionStatus& state) {
   // 8 bytes per grid.
   status.gridState = state.gridState;
   state.gridState += 8;
-  // 8 bytes per lane. 8 for the next
-  // row pointer to look at.
   status.blockState = state.blockState;
-  state.blockState += kBlockSize * 8;
+  state.blockState += sizeof(HashJoinExpandBlockStatus);
 }
 
 exec::BlockingReason AbstractHashJoinExpand::isBlocked(
@@ -532,6 +537,89 @@ void resupplyJoinTable(
   state->headerToDevice(*deviceStream);
   deviceStream->wait();
   WaveStream::releaseStream(std::move(deviceStream));
+}
+
+namespace {
+std::atomic<int64_t> accumulatorInstallmentCounter{0};
+
+// Adds an installment to the AccumulatorArena of the group by of 'inst' if a
+// kernel ran out of space in it. Several streams may ask, the first one adds
+// the space for all.
+void restockAccumulators(
+    WaveStream& stream,
+    const std::vector<WaveStream*>& /*otherStreams*/,
+    AbstractInstruction& inst) {
+  auto& space = inst.as<AbstractAccumulatorSpace>();
+  auto* state =
+      stream.operatorState(space.state->id)->as<AggregateOperatorState>();
+  auto deviceStream = WaveStream::streamFromReserve();
+  state->headerToHost(*deviceStream);
+  auto& arena = state->hostHead()->accumulatorArena;
+  if (arena.bytesNeeded == 0) {
+    WaveStream::releaseStream(std::move(deviceStream));
+    return;
+  }
+  const int64_t size = std::max<int64_t>(
+      {FLAGS_wave_accumulator_arena_bytes,
+       2 * arena.capacity,
+       2 * static_cast<int64_t>(arena.bytesNeeded)});
+  auto buffer = state->arena->allocate<char>(size);
+  state->buffers.push_back(buffer);
+  TR(&stream,
+     fmt::format(
+         "accumulator arena: capacity={} needed={} new={}\n",
+         arena.capacity,
+         arena.bytesNeeded,
+         size));
+  arena = AccumulatorArena{
+      .base = buffer->as<char>(),
+      .capacity = size,
+      .fill = 0,
+      .bytesNeeded = 0};
+  state->headerToDevice(*deviceStream);
+  deviceStream->wait();
+  WaveStream::releaseStream(std::move(deviceStream));
+  ++accumulatorInstallmentCounter;
+}
+} // namespace
+
+int64_t numAccumulatorInstallments() {
+  return accumulatorInstallmentCounter;
+}
+
+void AbstractAccumulatorSpace::reserveState(InstructionStatus& reservedState) {
+  instructionStatus = reservedState;
+  reservedState.gridState += sizeof(AccumulatorReturn);
+}
+
+AdvanceResult AbstractAccumulatorSpace::canAdvance(
+    WaveStream& stream,
+    LaunchControl* /*control*/,
+    OperatorState* /*state*/,
+    int32_t /*instructionIdx*/) const {
+  if (!needsRetry(stream)) {
+    return {};
+  }
+  stream.clearGridStatus<AccumulatorReturn>(instructionStatus);
+  TR(&stream, fmt::format("accumulator retry label={}", continueLabel));
+  // The arena is shared by the Drivers of the group by. All Drivers stop
+  // while one adds space.
+  return {
+      .numRows = stream.numRows(),
+      .continueLabel = continueLabel,
+      .isRetry = true,
+      .syncDrivers = true,
+      .updateStatus = restockAccumulators,
+      .reason = stream.operatorState(state->id)};
+}
+
+bool AbstractAccumulatorSpace::needsRetry(WaveStream& stream) const {
+  auto* gridState = stream.gridStatus<AccumulatorReturn>(instructionStatus);
+  return gridState && gridState->needSpace != 0;
+}
+
+std::string AbstractAccumulatorSpace::toString() const {
+  return fmt::format("AbstractAccumulatorSpace label={}", continueLabel);
 }
 
 namespace {
@@ -758,8 +846,20 @@ int32_t allocatedRowBytes(const AllocationRange& range) {
 void AbstractHashBuild::pipelineFinished(WaveStream& stream, Program* program) {
   auto deviceStream = WaveStream::streamFromReserve();
   auto stateId = state->id;
-  auto state = std::dynamic_pointer_cast<HashTableHolder>(
-      stream.operatorStateShared(stateId));
+  std::shared_ptr<HashTableHolder> state;
+  {
+    auto* states = stream.taskStateMap();
+    std::lock_guard<std::mutex> statesLock(states->mutex);
+    const auto entry = states->states.find(stateId);
+    if (entry != states->states.end()) {
+      state = std::dynamic_pointer_cast<HashTableHolder>(entry->second);
+    } else {
+      // The build side had no rows, so no launch made the table.
+      state = std::dynamic_pointer_cast<HashTableHolder>(
+          stateCreateFunction()(stream));
+      states->states.emplace(stateId, state);
+    }
+  }
   state->headerToHost(*deviceStream);
   auto* hashTable = state->hostTable();
   allocatorsToRanges(state.get());

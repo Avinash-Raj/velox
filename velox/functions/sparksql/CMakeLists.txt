@@ -33,6 +33,7 @@ velox_link_libraries(velox_spark_query_config velox_config_property velox_core)
 
 add_subdirectory(coercion)
 add_subdirectory(specialforms)
+add_subdirectory(types)
 velox_add_library(
   velox_functions_spark_impl
   ArrayGetFunction.cpp
@@ -59,6 +60,7 @@ velox_add_library(
   Map.cpp
   MapFromArrays.cpp
   MapFromEntries.cpp
+  MapSort.cpp
   RegexFunctions.cpp
   Size.cpp
   String.cpp
@@ -114,6 +116,7 @@ velox_add_library(
   Map.h
   MapFromArrays.h
   MapFromEntries.h
+  MapSort.h
   MaskFunction.h
   MightContain.h
   MonotonicallyIncreasingId.h

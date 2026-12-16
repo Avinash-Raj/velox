@@ -826,6 +826,16 @@ class QueryConfig {
       false,
       "Enable prefix sort in spill instead of timsort.")
 
+  /// Maximum scratch memory in bytes per spill run for prefix-sort. 0 means no
+  /// byte limit.
+  VELOX_QUERY_CONFIG(
+      kSpillPrefixSortMaxBytes,
+      spillPrefixSortMaxBytes,
+      "spill_prefixsort_max_bytes",
+      uint64_t,
+      256ULL << 20,
+      "Maximum scratch bytes per spill run for prefix-sort. 0 means no limit.")
+
   /// Specifies spill write buffer size in bytes. 0 disables buffering.
   VELOX_QUERY_CONFIG(
       kSpillWriteBufferSize,
@@ -953,6 +963,16 @@ class QueryConfig {
       bool,
       false,
       "Finish hash probe early on empty build table.")
+
+  /// If true, an inner nested loop join with no build rows finishes without
+  /// reading its probe side.
+  VELOX_QUERY_CONFIG(
+      kNestedLoopJoinFinishEarlyOnEmptyBuild,
+      nestedLoopJoinFinishEarlyOnEmptyBuild,
+      "nested_loop_join_finish_early_on_empty_build",
+      bool,
+      false,
+      "Finish an inner nested loop join early on an empty build side.")
 
   /// Whether hash probe can generate any dynamic filter and push down to
   /// upstream operators.

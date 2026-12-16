@@ -191,6 +191,11 @@ Generic Configuration
      - integer
      - 1000
      - The minimum number of table rows that can trigger the parallel hash join table build.
+   * - nested_loop_join_finish_early_on_empty_build
+     - bool
+     - false
+     - If true, an inner nested loop join with no build rows finishes without
+       reading its probe side.
    * - hash_probe_dynamic_filter_pushdown_enabled
      - bool
      - true
@@ -636,6 +641,10 @@ Spilling
      - false
      - Enable the prefix sort or fallback to timsort in spill. The prefix sort is faster than std::sort but requires the
        memory to build normalized prefix keys, which might have potential risk of running out of server memory.
+   * - spill_prefixsort_max_bytes
+     - integer
+     - 268435456
+     - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
    * - spiller_start_partition_bit
      - integer
      - 29

@@ -178,6 +178,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kSpillCompressionKind);
     VELOX_REGISTER_QUERY_CONFIG(kSpillNumMaxMergeFiles);
     VELOX_REGISTER_QUERY_CONFIG(kSpillPrefixSortEnabled);
+    VELOX_REGISTER_QUERY_CONFIG(kSpillPrefixSortMaxBytes);
     VELOX_REGISTER_QUERY_CONFIG(kSpillWriteBufferSize);
     VELOX_REGISTER_QUERY_CONFIG(kSpillReadBufferSize);
     VELOX_REGISTER_QUERY_CONFIG(kSpillFileCreateConfig);
@@ -198,6 +199,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
 
     // Hash probe.
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeFinishEarlyOnEmptyBuild);
+    VELOX_REGISTER_QUERY_CONFIG(kNestedLoopJoinFinishEarlyOnEmptyBuild);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeDynamicFilterPushdownEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeStringDynamicFilterPushdownEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeBloomFilterPushdownMaxSize);

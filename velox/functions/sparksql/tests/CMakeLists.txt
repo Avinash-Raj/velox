@@ -71,6 +71,7 @@ add_executable(
   MapConcatTest.cpp
   MapFromArraysTest.cpp
   MapFromEntriesTest.cpp
+  MapSortTest.cpp
   MapTest.cpp
   MapZipWithTest.cpp
   MaskTest.cpp
@@ -114,6 +115,8 @@ add_test(velox_functions_spark_test velox_functions_spark_test)
 target_link_libraries(
   velox_functions_spark_test
   velox_functions_spark
+  velox_spark_types
+  velox_spark_type_registration
   velox_functions_test_lib
   velox_exec_test_lib
   velox_expression_fuzzer_test_utility
