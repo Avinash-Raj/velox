@@ -43,6 +43,15 @@ class JitExpression : public CudfExpression {
       rmm::device_async_resource_ref mr,
       bool finalize = false) override;
 
+  // Hands activeRows to the subexpressions the tree precomputes, and ANDs it
+  // into the result, as ASTExpression::evalOnRows does.
+  ColumnOrView evalOnRows(
+      std::vector<cudf::column_view> inputColumnViews,
+      const RowMask& activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false) override;
+
   void close() override;
 
   // Check if this specific operation (not its children) can be evaluated by
@@ -50,6 +59,14 @@ class JitExpression : public CudfExpression {
   static bool canEvaluate(const core::TypedExprPtr& expr);
 
  private:
+  // eval() with activeRows null, evalOnRows() without the final AND otherwise.
+  ColumnOrView evaluate(
+      const std::vector<cudf::column_view>& inputColumnViews,
+      const RowMask* activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize);
+
   ASTExpression expr_;
 };
 

@@ -1465,6 +1465,47 @@ TEST_F(CudfFilterProjectTest, failFastKernelGuardedOnRowField) {
       vectors, {"if(cardinality(s.a) >= 3, s.a[3], CAST(0 AS BIGINT)) AS r"});
 }
 
+// A guard hides the rows it decides as NULL in the failing operand's inputs,
+// but coalesce turns them valid again: into an index of 0, which element_at
+// rejects whatever the array holds, and into a time from_unixtime cannot
+// represent. Each guard decides rows 1 and 3.
+TEST_F(CudfFilterProjectTest, failFastKernelGuardedOverNullTurnedValid) {
+  auto data = makeRowVector(
+      {"event_id", "a", "idx", "seconds"},
+      {makeFlatVector<int64_t>({0, 1, 2, 3}),
+       makeArrayVector<int64_t>({{1, 2, 3}, {1}, {4, 5, -6}, {}}),
+       makeFlatVector<int64_t>({1, 5, 2, 7}),
+       makeFlatVector<double>({0.0, 1e300, 5.0, -1e300})});
+  std::vector<RowVectorPtr> vectors{data};
+
+  const std::string elementAt =
+      "element_at(a, coalesce(idx, CAST(0 AS BIGINT)))";
+  const std::string toUnixtime =
+      "to_unixtime(from_unixtime(coalesce(seconds, 1e300)))";
+  for (const auto& [guard, op, failing] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"cardinality(a) >= 3", "AND", elementAt + " > 0"},
+           {"cardinality(a) < 3", "OR", elementAt + " > 0"},
+           {"abs(seconds) < 1e10", "AND", toUnixtime + " >= 0.0"},
+           {"abs(seconds) >= 1e10", "OR", toUnixtime + " >= 0.0"}}) {
+    for (const auto& condition :
+         {fmt::format("{} {} {}", guard, op, failing),
+          fmt::format("{} {} {}", failing, op, guard)}) {
+      SCOPED_TRACE(condition);
+      assertFilterMatchesVelox(vectors, condition);
+      assertProjectMatchesVelox(vectors, {condition + " AS r"});
+    }
+  }
+
+  // The branches of an IF, and from_unixtime in a branch without coalesce.
+  assertProjectMatchesVelox(
+      vectors,
+      {"if(cardinality(a) >= 3, " + elementAt + ", CAST(0 AS BIGINT)) AS r",
+       "if(abs(seconds) >= 1e10, 0.0, " + toUnixtime + ") AS t",
+       "if(abs(seconds) < 1e10, to_unixtime(from_unixtime(seconds)), 0.0) "
+       "AS plain"});
+}
+
 TEST_F(CudfFilterProjectTest, dateTruncTimestampUnits) {
   auto vectors = makeTimestampExtractVectors();
   const std::vector<std::string> projections{
@@ -3396,6 +3437,40 @@ TEST_F(CudfPrestoFunctionTest, joinFilterConjunctStaysOnAst) {
 
   EXPECT_TRUE(
       spansBothSides("u_date >= t_date AND element_at(t_arr, u_k) > 0"));
+}
+
+// An operand needs its special form's active rows only if a kernel in it that
+// fails on an invalid row reads a node that can turn a hidden row's NULL into
+// a value. Below such a kernel, or with no such node, masking the inputs is
+// enough. element_at checks a zero index whether or not the array is NULL, so
+// coalescing the index alone needs the active rows too.
+TEST_F(CudfPrestoFunctionTest, nullTurnedValidBelowFailingKernel) {
+  const auto rowType = ROW(
+      {{"a", ARRAY(BIGINT())},
+       {"i", BIGINT()},
+       {"q", DECIMAL(5, 2)},
+       {"d", DECIMAL(5, 2)}});
+  const auto needsActiveRows = [&](const std::string& expr) {
+    SCOPED_TRACE(expr);
+    return cudf_velox::needsActiveRows(
+        cudf_velox::test_utils::optimizeTypedExpr(
+            expr, rowType, queryCtx_.get(), &execCtx_));
+  };
+  const std::string zero = "CAST('0.00' AS DECIMAL(5, 2))";
+
+  EXPECT_TRUE(needsActiveRows("q / coalesce(d, " + zero + ")"));
+  EXPECT_TRUE(needsActiveRows("q / greatest(d, " + zero + ")"));
+  EXPECT_TRUE(
+      needsActiveRows("q / CASE WHEN d IS NULL THEN " + zero + " ELSE d END"));
+  EXPECT_TRUE(
+      needsActiveRows("element_at(a, coalesce(i, CAST(0 AS BIGINT))) > 0"));
+
+  EXPECT_FALSE(needsActiveRows("q / d"));
+  EXPECT_FALSE(needsActiveRows("element_at(a, i) > 0"));
+  EXPECT_FALSE(
+      needsActiveRows("coalesce(q / d, CAST('0.00' AS DECIMAL(7, 2)))"));
+  EXPECT_FALSE(
+      needsActiveRows("coalesce(element_at(a, i), CAST(0 AS BIGINT)) > 0"));
 }
 
 TEST_F(CudfSimpleFilterProjectTest, castToSmallInt) {
