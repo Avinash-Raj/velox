@@ -1497,6 +1497,39 @@ TEST_F(CudfDecimalTest, decimalDivideOfCoalesceGuardedByConjunct) {
   assertCpuAndGpuAgree(plan);
 }
 
+// TODO(#19677): Both operands of the AND can fail, so neither guards the
+// other. Row 1's first divide fails on its zero d1, but its second operand is
+// false and decides the row, so Velox CPU drops the error and gives false.
+// The GPU runs the first operand over every row and fails the batch. Once
+// per-row errors let the AND clear errors on the rows it decides, this
+// should match the CPU.
+TEST_F(CudfDecimalTest, decimalDivideInBothConjunctOperands) {
+  std::vector<RowVectorPtr> vectors = {makeRowVector(
+      {"q1", "d1", "q2", "d2"},
+      {
+          makeFlatVector<int64_t>({1000, 1000, 100}, DECIMAL(5, 2)),
+          makeFlatVector<int64_t>({200, 0, 200}, DECIMAL(5, 2)),
+          makeFlatVector<int64_t>({600, 100, 500}, DECIMAL(5, 2)),
+          makeFlatVector<int64_t>({300, 200, 0}, DECIMAL(5, 2)),
+      })};
+  const std::string one = "CAST('1.00' AS DECIMAL(7, 2))";
+  const auto plan =
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project({"q1 / d1 > " + one + " AND q2 / d2 > " + one + " AS both"})
+          .planNode();
+
+  unregisterCudf();
+  facebook::velox::test::assertEqualVectors(
+      makeRowVector({"both"}, {makeFlatVector<bool>({true, false, false})}),
+      facebook::velox::exec::test::AssertQueryBuilder(plan).copyResults(
+          pool()));
+  registerCudf();
+  VELOX_ASSERT_USER_THROW(
+      facebook::velox::exec::test::AssertQueryBuilder(plan).copyResults(pool()),
+      "Division by zero");
+}
+
 // A field reference reads a ROW field with the field's own null mask, so the
 // rows a guard decides must be hidden in each field, not only in the ROW. Row
 // 0 has a zero divisor and row 2 a null one. `q` has no nulls, so it takes the
