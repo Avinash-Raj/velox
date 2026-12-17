@@ -752,12 +752,15 @@ int AstContext::findExpressionSide(const core::TypedExprPtr& expr) const {
   return foundSide;
 }
 
+// With \p activeRows, evaluates each compiled node with
+// CudfExpression::evalOnRows(), for an AST that is itself evaluated that way.
 std::vector<ColumnOrView> precomputeSubexpressions(
     const std::vector<cudf::column_view>& inputColumnViews,
     const std::vector<PrecomputeInstruction>& precomputeInstructions,
     const std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    const RowMask* activeRows = nullptr) {
   std::vector<ColumnOrView> precomputedColumns;
   precomputedColumns.reserve(precomputeInstructions.size());
 
@@ -771,11 +774,17 @@ std::vector<ColumnOrView> precomputeSubexpressions(
 
     // If a compiled cudf node is available, evaluate it directly.
     if (cudf_expression) {
-      auto result = cudf_expression->eval(
-          inputColumnViews,
-          stream,
-          get_output_mr(),
-          /*finalize=*/true);
+      auto result = activeRows != nullptr ? cudf_expression->evalOnRows(
+                                                inputColumnViews,
+                                                *activeRows,
+                                                stream,
+                                                get_output_mr(),
+                                                /*finalize=*/true)
+                                          : cudf_expression->eval(
+                                                inputColumnViews,
+                                                stream,
+                                                get_output_mr(),
+                                                /*finalize=*/true);
       precomputedColumns.push_back(std::move(result));
       continue;
     }

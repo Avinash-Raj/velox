@@ -16,6 +16,8 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
+#include "velox/experimental/cudf/expression/PrestoFunctions.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -53,9 +55,12 @@ class CudfDecimalTest : public exec::test::OperatorTestBase {
     VELOX_CHECK_EQ(0, static_cast<int>(cudaSetDevice(0)));
     VELOX_CHECK_EQ(0, static_cast<int>(cudaFree(nullptr)));
     registerCudf();
+    // For is_null, which IS NULL on a DECIMAL needs: AST takes no DECIMAL.
+    registerPrestoFunctions(CudfConfig::getInstance().functionNamePrefix);
   }
 
   void TearDown() override {
+    unregisterFunctions();
     unregisterCudf();
     exec::test::OperatorTestBase::TearDown();
   }
@@ -1240,6 +1245,74 @@ TEST_F(CudfDecimalTest, decimalDivideByZeroGuardedByConditional) {
           .planNode());
 }
 
+// A special form hides the rows it does not evaluate an operand on as NULL in
+// that operand's inputs, but a node that gives a value where its input is NULL
+// can turn them valid again. Each divisor here turns a hidden row into zero,
+// so the divide fails the batch unless the special form's active rows are
+// ANDed back into the divisor. No input holds a zero divisor and the numerator
+// is a constant, so only a hidden row can reach the divide as zero. greatest
+// and least are among such nodes, since the GPU kernels skip a NULL operand.
+TEST_F(CudfDecimalTest, decimalDivideGuardedOverNullTurnedValid) {
+  auto input = makeRowVector(
+      {"g", "d", "n"},
+      {
+          makeNullableFlatVector<int32_t>({0, 1, std::nullopt}),
+          makeFlatVector<int64_t>({500, 500, 500}, DECIMAL(5, 2)),
+          makeFlatVector<int64_t>({-500, -500, -500}, DECIMAL(5, 2)),
+      });
+  std::vector<RowVectorPtr> vectors = {input};
+  const std::string zero = "CAST('0.00' AS DECIMAL(5, 2))";
+  const std::string one = "CAST('1.00' AS DECIMAL(10, 2))";
+  // The type of one / divisor.
+  const std::string zeroQuotient = "CAST('0.00' AS DECIMAL(12, 2))";
+
+  for (const auto& divisor : std::vector<std::string>{
+           "coalesce(d, " + zero + ")",
+           "CASE WHEN d IS NULL THEN " + zero + " ELSE d END",
+           "if(d IS NOT NULL, d, " + zero + ")",
+           "if(d > " + zero + ", d, " + zero + ")",
+           "greatest(d, " + zero + ")",
+           "least(n, " + zero + ")"}) {
+    SCOPED_TRACE(divisor);
+    const auto quotient = one + " / " + divisor;
+    const auto positive = quotient + " > " + zeroQuotient;
+    // Row 2's null g sends it to the else branch and leaves it undecided by
+    // the AND, so the divide runs there, on a nonzero divisor.
+    assertCpuAndGpuAgree(
+        exec::test::PlanBuilder()
+            .values(vectors)
+            .project(
+                {"if(g > 0, " + quotient + ", " + zeroQuotient + ") AS t",
+                 "if(g <= 0, " + zeroQuotient + ", " + quotient + ") AS e",
+                 "g > 0 AND " + positive + " AS guarded",
+                 positive + " AND g > 0 AS reversed",
+                 "g <= 0 OR " + positive + " AS guardedOr",
+                 positive + " OR g <= 0 AS reversedOr"})
+            .planNode());
+    assertCpuAndGpuAgree(
+        exec::test::PlanBuilder()
+            .values(vectors)
+            .filter("g > 0 AND " + positive)
+            .planNode());
+  }
+
+  // A special form nested in a branch gets the rows of both. The inner IF
+  // sends the rows the outer one hides, where d reads NULL, to the branch with
+  // the divide, so limiting that branch to the inner IF's own rows would not
+  // keep the divide off them. Likewise the AND decides those rows, but its
+  // divisor turns them valid again.
+  const auto coalesced = one + " / coalesce(d, " + zero + ")";
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project(
+              {"if(g > 0, if(d IS NOT NULL, " + zeroQuotient + ", " +
+                   coalesced + "), " + zeroQuotient + ") AS nested",
+               "if(g > 0, d IS NOT NULL AND " + coalesced + " > " +
+                   zeroQuotient + ", false) AS conjunctInBranch"})
+          .planNode());
+}
+
 // AND and OR guard their later operands the same way: LogicalFunction folds
 // operands materialized over every row, so without narrowing, a divide behind
 // a guard would still reach the rows the guard decides.
@@ -1400,11 +1473,11 @@ TEST_F(CudfDecimalTest, decimalMultiplyOverflowGuarded) {
           .planNode());
 }
 
-// TODO(#19677): A null-filling call under a fail-fast one undoes the masking.
-// Row 0's false flag decides the AND, so r and c reach the divide as null,
-// coalesce turns both into 0.00, and the divide fails the batch, where the
-// CPU never divides on that row. Once active rows travel apart from null
-// masks, this should match the CPU.
+// A call that can give a value where its input is null, such as coalesce,
+// must not undo the guard's masking. The rows a guard decides reach the
+// operand as null, and coalesce could turn them into a value that makes a
+// fail-fast call above it, such as a divide, fail the batch on a row Velox
+// CPU never evaluates.
 TEST_F(CudfDecimalTest, decimalDivideOfCoalesceGuardedByConjunct) {
   std::vector<RowVectorPtr> vectors = {makeRowVector(
       {"flag", "r", "c"},
@@ -1421,16 +1494,7 @@ TEST_F(CudfDecimalTest, decimalDivideOfCoalesceGuardedByConjunct) {
               {"flag AND coalesce(r, " + zero + ") / coalesce(c, " + zero +
                ") > CAST('1.50' AS DECIMAL(7, 2)) AS guarded"})
           .planNode();
-
-  unregisterCudf();
-  facebook::velox::test::assertEqualVectors(
-      makeRowVector({"guarded"}, {makeFlatVector<bool>({false, true})}),
-      facebook::velox::exec::test::AssertQueryBuilder(plan).copyResults(
-          pool()));
-  registerCudf();
-  VELOX_ASSERT_USER_THROW(
-      facebook::velox::exec::test::AssertQueryBuilder(plan).copyResults(pool()),
-      "Division by zero");
+  assertCpuAndGpuAgree(plan);
 }
 
 // A field reference reads a ROW field with the field's own null mask, so the

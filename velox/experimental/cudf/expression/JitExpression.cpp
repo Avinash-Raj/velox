@@ -35,12 +35,35 @@ ColumnOrView JitExpression::eval(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
     bool finalize) {
+  return evaluate(inputColumnViews, nullptr, stream, mr, finalize);
+}
+
+ColumnOrView JitExpression::evalOnRows(
+    std::vector<cudf::column_view> inputColumnViews,
+    const RowMask& activeRows,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    bool finalize) {
+  return applyActiveRows(
+      evaluate(inputColumnViews, &activeRows, stream, mr, finalize),
+      activeRows,
+      stream,
+      mr);
+}
+
+ColumnOrView JitExpression::evaluate(
+    const std::vector<cudf::column_view>& inputColumnViews,
+    const RowMask* activeRows,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    bool finalize) {
   auto precomputedColumns = precomputeSubexpressions(
       inputColumnViews,
       expr_.precomputeInstructions_,
       expr_.scalars_,
       expr_.inputRowSchema_,
-      stream);
+      stream,
+      activeRows);
 
   // Make table_view from input columns and precomputed columns
   std::vector<cudf::column_view> allColumnViews(inputColumnViews);

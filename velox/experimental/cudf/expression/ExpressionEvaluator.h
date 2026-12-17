@@ -24,6 +24,9 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+
+#include <cuda/buffer>
 
 #include <functional>
 #include <memory>
@@ -109,7 +112,9 @@ using CudfCanEvaluate = std::function<
 /// Optional check that the function's kernel, for `expr`, fails the whole batch
 /// on one row's value, e.g. a DECIMAL divide by zero, where Velox CPU fails
 /// only if it evaluates that row. Special forms null the rows Velox CPU would
-/// skip, which such kernels pass; a function like coalesce can undo that.
+/// skip, which such kernels pass. A function like coalesce can make such a row
+/// valid again, so the special form then evaluates the operand with
+/// CudfExpression::evalOnRows(); see needsActiveRows().
 using CudfFailsOnInvalidRow =
     std::function<bool(const core::TypedExprPtr& expr)>;
 
@@ -168,6 +173,17 @@ void unregisterFunctions();
 /// unregisterFunctions() turns them off as well.
 void setPrestoCastEnabled(bool enabled);
 
+/// A row mask and its count of unset bits. Shared, because the views over the
+/// inputs it masks can borrow it.
+struct RowMask {
+  std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>> bits;
+  cudf::size_type unsetCount{0};
+
+  const cudf::bitmask_type* data() const {
+    return reinterpret_cast<const cudf::bitmask_type*>(bits->data());
+  }
+};
+
 class CudfExpression {
  public:
   virtual ~CudfExpression() = default;
@@ -178,7 +194,28 @@ class CudfExpression {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr,
       bool finalize = false) = 0;
+
+  /// Evaluates for a special form that takes this subtree's result only on
+  /// \p activeRows and hands it inputs that are NULL on the other rows. A node
+  /// that can give a value where an input is NULL, such as coalesce, would
+  /// make such a row valid again for the nodes above it, so each one's result
+  /// has \p activeRows ANDed back into its null mask. By default, that is done
+  /// to the result of eval().
+  virtual ColumnOrView evalOnRows(
+      std::vector<cudf::column_view> inputColumnViews,
+      const RowMask& activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false);
 };
+
+/// \p result with \p activeRows ANDed into its null mask. A view is copied
+/// first, since the new null mask must outlive this call.
+ColumnOrView applyActiveRows(
+    ColumnOrView result,
+    const RowMask& activeRows,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
 
 using CudfExpressionPtr = std::shared_ptr<CudfExpression>;
 
@@ -197,6 +234,15 @@ class FunctionExpression : public CudfExpression {
       rmm::device_async_resource_ref mr,
       bool finalize = false) override;
 
+  /// Hands \p activeRows to each child whose subtree can turn a NULL into a
+  /// value, and ANDs it into this node's result if this node can.
+  ColumnOrView evalOnRows(
+      std::vector<cudf::column_view> inputColumnViews,
+      const RowMask& activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false) override;
+
   void close() override;
 
   /// Checks if this operation supports the expression and session config.
@@ -206,6 +252,21 @@ class FunctionExpression : public CudfExpression {
       const core::QueryConfig& config);
 
  private:
+  /// eval() with \p activeRows null, evalOnRows() otherwise.
+  ColumnOrView evaluate(
+      std::vector<cudf::column_view> inputColumnViews,
+      const RowMask* activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize);
+
+  ColumnOrView evalSubexpression(
+      size_t index,
+      const std::vector<cudf::column_view>& inputColumnViews,
+      const RowMask* activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr);
+
   static std::unique_ptr<cudf::column> makeStructChildColumn(
       ColumnOrView& structColumn,
       cudf::size_type childIndex,
@@ -221,6 +282,16 @@ class FunctionExpression : public CudfExpression {
   int32_t fieldIndex_{-1};
 
   RowTypePtr inputRowSchema_;
+
+  // What evalOnRows needs, found on its first call so that eval alone does
+  // not pay for walking the subtrees.
+  struct ActiveRowsPlan {
+    // This node can give a value where an input is NULL.
+    bool turnsNullValid{false};
+    // For each of subexpressions_, its subtree holds such a node.
+    std::vector<bool> subexpressionTurnsNullValid;
+  };
+  std::optional<ActiveRowsPlan> activeRowsPlan_;
 };
 
 /// Evaluates AND and OR, handing each operand that can fail only the rows the
@@ -242,9 +313,24 @@ class ConjunctExpression : public CudfExpression {
       rmm::device_async_resource_ref mr,
       bool finalize = false) override;
 
+  /// Treats the rows outside \p activeRows as decided from the start.
+  ColumnOrView evalOnRows(
+      std::vector<cudf::column_view> inputColumnViews,
+      const RowMask& activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false) override;
+
   void close() override;
 
  private:
+  /// eval() with \p activeRows null, evalOnRows() otherwise.
+  ColumnOrView evaluate(
+      const std::vector<cudf::column_view>& inputColumnViews,
+      const RowMask* activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr);
+
   bool isAnd_{false};
   std::shared_ptr<CudfFunction> function_;
   // The non-constant operands, those that cannot fail first; LogicalFunction
@@ -253,6 +339,10 @@ class ConjunctExpression : public CudfExpression {
   // For each operand in subexpressions_, the input columns to hide the
   // decided rows in: those it reads if it can fail on a row, else none.
   std::vector<std::vector<cudf::size_type>> maskedColumns_;
+  // For each operand in subexpressions_, needsActiveRows(): hiding the
+  // decided rows in its inputs is not enough, since a node in it can turn
+  // them valid again before they reach a kernel that fails on them.
+  std::vector<bool> operandNeedsActiveRows_;
 };
 
 /// Evaluates IF and single-branch SWITCH, handing each branch that can fail
@@ -273,6 +363,16 @@ class ConditionalExpression : public CudfExpression {
       rmm::device_async_resource_ref mr,
       bool finalize = false) override;
 
+  /// Limits each branch to the rows of \p activeRows it supplies: a row
+  /// outside them can still have a valid condition, computed from inputs that
+  /// a node in the condition turned valid.
+  ColumnOrView evalOnRows(
+      std::vector<cudf::column_view> inputColumnViews,
+      const RowMask& activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false) override;
+
   void close() override;
 
   /// True if the condition is computed, which the branch masks are built from.
@@ -282,6 +382,14 @@ class ConditionalExpression : public CudfExpression {
       const core::QueryConfig& config);
 
  private:
+  /// eval() with \p activeRows null, evalOnRows() otherwise.
+  ColumnOrView evaluate(
+      const std::vector<cudf::column_view>& inputColumnViews,
+      const RowMask* activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize);
+
   core::TypedExprPtr expr_;
   std::shared_ptr<CudfFunction> function_;
   // The condition followed by the non-constant branches; SwitchFunction
@@ -295,6 +403,11 @@ class ConditionalExpression : public CudfExpression {
   // rows it does not supply in: those it reads if it can fail on a row, else
   // none.
   std::vector<std::vector<cudf::size_type>> maskedColumns_;
+  // needsActiveRows() for the condition, which evalOnRows hands its active
+  // rows, and for each branch in subexpressions_[1..], which gets the rows it
+  // supplies.
+  bool conditionNeedsActiveRows_{false};
+  std::vector<bool> branchNeedsActiveRows_;
 };
 
 /// The evaluator for a special form, a call that, like Velox CPU's ConjunctExpr
@@ -326,6 +439,13 @@ void registerCudfSpecialForm(
 /// AST and JIT evaluators, which run every operand over every row, turn it
 /// down.
 bool needsOperandNarrowing(const core::TypedExprPtr& expr);
+
+/// True if, somewhere in `expr`, a kernel that fails on an invalid row reads a
+/// node that can give a value where its input is NULL, such as coalesce or
+/// is_null. A special form hides the rows it does not evaluate an operand on
+/// as NULL in that operand's inputs, and such a node turns them valid again,
+/// so the operand is evaluated with CudfExpression::evalOnRows().
+bool needsActiveRows(const core::TypedExprPtr& expr);
 
 /// True if the special-form evaluator registered for `expr` can evaluate it:
 /// the call needs narrowing and FunctionExpression can evaluate it. Does not

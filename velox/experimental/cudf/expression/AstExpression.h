@@ -63,6 +63,16 @@ class ASTExpression : public CudfExpression {
       rmm::device_async_resource_ref mr,
       bool finalize = false) override;
 
+  /// Hands \p activeRows to the subexpressions the tree precomputes, and ANDs
+  /// it into the result, since an AST operator such as IS_NULL can turn a NULL
+  /// into a value.
+  ColumnOrView evalOnRows(
+      std::vector<cudf::column_view> inputColumnViews,
+      const RowMask& activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false) override;
+
   void close() override;
 
   /// Check if this specific operation (not its children) can be evaluated by
@@ -70,6 +80,15 @@ class ASTExpression : public CudfExpression {
   static bool canEvaluate(const core::TypedExprPtr& expr);
 
  private:
+  /// eval() with \p activeRows null, evalOnRows() without the final AND
+  /// otherwise.
+  ColumnOrView evaluate(
+      const std::vector<cudf::column_view>& inputColumnViews,
+      const RowMask* activeRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize);
+
   core::TypedExprPtr expr_;
 
   cudf::ast::tree cudfTree_;
