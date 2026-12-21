@@ -4134,12 +4134,16 @@ TEST_F(CudfPrestoCastTest, castFromVarcharNamesFirstOffendingRow) {
 // castFromVarcharRunsOnGpu.
 TEST_F(CudfPrestoCastTest, castFromVarcharUnderIf) {
   const auto rowType = ROW({{"c0", VARCHAR()}});
-  const auto input = makeRowVector(
-      {makeNullableFlatVector<std::string>({"1", "x", std::nullopt, "3", ""})});
+  const auto input = makeRowVector({makeNullableFlatVector<std::string>(
+      {"1", "x", std::nullopt, "3", "", "-7"})});
   assertExpressionMatchesCpu(
       "if(c0 <> 'x' and c0 <> '', cast(c0 as bigint), 0)", input, rowType);
   assertExpressionMatchesCpu(
       "if(c0 = 'x' or c0 = '', 0, cast(c0 as bigint))", input, rowType);
+  assertExpressionMatchesCpu(
+      "if(c0 IS NULL or c0 = 'x' or c0 = '', 0, cast(COALESCE(c0, 'bad') as bigint))",
+      input,
+      rowType);
 }
 
 TEST_F(CudfPrestoCastTest, castFromVarcharToBoolean) {
