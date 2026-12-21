@@ -4144,6 +4144,19 @@ TEST_F(CudfPrestoCastTest, castFromVarcharUnderIf) {
       "if(c0 IS NULL or c0 = 'x' or c0 = '', 0, cast(COALESCE(c0, 'bad') as bigint))",
       input,
       rowType);
+
+  // The cast must report 'abc' from row 1, not 'bad' from the skipped row 0.
+  const auto invalidInput = makeRowVector(
+      {makeNullableFlatVector<std::string>({std::nullopt, "abc"})});
+  const std::string expr =
+      "if(c0 is null, 0, cast(coalesce(c0, 'bad') as bigint))";
+  const std::string message = "Cannot cast VARCHAR 'abc' to BIGINT.";
+  auto exprSet = compileExpression(expr, rowType);
+  VELOX_ASSERT_USER_THROW(
+      functions::test::FunctionBaseTest::evaluate(*exprSet, invalidInput),
+      message);
+  VELOX_ASSERT_USER_THROW(
+      evaluate(makeTypedExpr(expr, rowType), invalidInput), message);
 }
 
 TEST_F(CudfPrestoCastTest, castFromVarcharToBoolean) {
