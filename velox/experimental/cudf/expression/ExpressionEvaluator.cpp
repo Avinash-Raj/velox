@@ -1431,10 +1431,11 @@ class BinaryFunction : public CudfFunction {
           lhsView, rhsView, op_, type_, stream, withTempMr(mr));
     } else if (left_ == nullptr) {
       if (op_ == cudf::binary_operator::DIV && cudf::is_fixed_point(type_)) {
-        if (decimalScalarIsZero(*right_, stream)) {
+        auto lhsView = asView(inputColumns[0]);
+        if (decimalScalarIsZero(*right_, stream) &&
+            lhsView.null_count() < lhsView.size()) {
           VELOX_USER_FAIL("Division by zero");
         }
-        auto lhsView = asView(inputColumns[0]);
         const auto workingType =
             decimalDivisionWorkingType(lhsView.type(), right_->type(), type_);
         std::unique_ptr<cudf::column> lhsCast;
