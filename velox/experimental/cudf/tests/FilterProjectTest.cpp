@@ -1506,6 +1506,19 @@ TEST_F(CudfFilterProjectTest, failFastKernelGuardedOverNullTurnedValid) {
        "AS plain"});
 }
 
+TEST_F(CudfFilterProjectTest, likeWithConcatGuardedByIf) {
+  // All patterns are valid before masking. On the skipped row, cuDF concat
+  // treats the masked p as empty, leaving a dangling '#' unless the branch
+  // mask is reapplied before LIKE validates the pattern.
+  auto data = makeRowVector(
+      {"flag", "s", "p"},
+      {makeFlatVector<bool>({true, false, true}),
+       makeFlatVector<std::string>({"%", "_", "x"}),
+       makeFlatVector<std::string>({"%", "_", "%"})});
+  assertProjectMatchesVelox(
+      {data}, {"if(flag, like(s, concat('#', p), '#'), false) AS r"});
+}
+
 TEST_F(CudfFilterProjectTest, dateTruncTimestampUnits) {
   auto vectors = makeTimestampExtractVectors();
   const std::vector<std::string> projections{

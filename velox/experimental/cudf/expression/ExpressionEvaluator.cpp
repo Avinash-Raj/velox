@@ -3846,9 +3846,9 @@ bool hasFailFastSubexpr(const core::TypedExprPtr& expr) {
 // Returns true if 'expr' itself can give a value on a row where an input is
 // NULL: a function that is not default-null in Velox, such as coalesce,
 // is_null, if, switch, and and or, or one Velox does not know, and a ROW
-// constructor, whose ROW is valid whatever its fields hold. greatest and least
-// are default-null in Velox, but the cuDF kernels skip a NULL operand
-// (NULL_MAX and NULL_MIN).
+// constructor, whose ROW is valid whatever its fields hold. Velox marks
+// greatest, least and concat as default-null, but cuDF skips NULL operands
+// for greatest and least and replaces them with empty strings for concat.
 bool canTurnNullValid(const core::TypedExprPtr& expr) {
   if (expr->kind() == core::ExprKind::kConcat) {
     return true;
@@ -3862,7 +3862,8 @@ bool canTurnNullValid(const core::TypedExprPtr& expr) {
   if (unprefixed.starts_with(prefix)) {
     unprefixed.remove_prefix(prefix.size());
   }
-  if (unprefixed == "greatest" || unprefixed == "least") {
+  if (unprefixed == "greatest" || unprefixed == "least" ||
+      unprefixed == "concat") {
     return true;
   }
   return !isDefaultNullBehavior(name).value_or(false);
